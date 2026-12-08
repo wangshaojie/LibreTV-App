@@ -1,6 +1,6 @@
 # 静观 TV（Android）
 
-原生 Android 客户端，**支持手机和 Android TV**。应用名 **静观 TV**，包名 `com.wangshaojie.libretv`，版本 `2.0.18`。最低 Android 5.0 / API 21，手机与电视使用同一个安装包。
+原生 Android 客户端，**支持手机和 Android TV**。应用名 **静观 TV**，包名 `com.wangshaojie.libretv`。最低 Android 5.0 / API 21，手机与电视使用同一个安装包。
 
 Android 8.0 以下的系统会加载内置的 Mozilla / certifi 根证书以补齐旧系统缺失的现代 CA，确保片源站点的 HTTPS 订阅读取成功；Android 8.0 及以上直接使用系统证书库。应用始终验证证书链和主机名，不修改系统证书、不跳过校验。根证书来源、固定提交与许可见 APK 的 assets/ca-bundle-source.txt。
 
@@ -8,8 +8,7 @@ Android 8.0 以下的系统会加载内置的 Mozilla / certifi 根证书以补�
 
 ## 下载与安装
 
-- [Android 5.0+ 通用版 APK](https://github.com/wangshaojie/LibreTV-App/releases/download/android-v2.0.15/LibreTV-App-Android-v2.0.15-universal-android5.apk)
-- [发布说明、源码和校验文件](https://github.com/wangshaojie/LibreTV-App/releases/tag/android-v2.0.15)
+- [下载 Android 5.0+ 通用版 APK](../README.md#android-通用版)
 
 手机直接下载安装，电视可用 U 盘或电视文件管理器打开 APK；系统弹出「允许安装未知来源应用」时选择允许即可。手机桌面和电视桌面均有启动入口；手机播放页的控制面板里可一键全屏（再点一次画面退出），电视采用横屏和明显的焦点边框。覆盖安装保留数据。
 
