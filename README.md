@@ -2,7 +2,7 @@
 
 # 静观 TV
 
-#### 本仓库fork自 https://github.com/wangshaojie/LibreTV-App 并在软件功能上做了小幅度改动，相关说明以该仓库为准
+#### 本仓库fork自 https://github.com/wangshaojie/LibreTV-App 并在软件功能上做了小幅度改动，相关说明以原仓库为准，请优先使用原仓库的资源
 
 ### 把 LibreTV 装进你的手机和电视 —— 原生客户端、免安装、数据只留在本机
 
