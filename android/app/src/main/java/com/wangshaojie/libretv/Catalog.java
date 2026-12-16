@@ -11,15 +11,18 @@ public final class Catalog {
     public static final class Item {
         public String title="", url="", group="", source="", sourceName="", vodId="",poster="",summary="",rating="",year="",remarks="",category="";
         public boolean live;
+        /** 这一集的地址是网页分享页（不是视频文件），播放前要先解析成 m3u8 直链。 */
+        public boolean webpage;
         public final Map<String,String> headers = new LinkedHashMap<>();
         public JSONObject json() {
             JSONObject j=new JSONObject();
-            try { j.put("title",title).put("url",url).put("group",group).put("source",source).put("sourceName",sourceName).put("vodId",vodId).put("live",live).put("headers",new JSONObject(headers)).put("poster",poster).put("summary",summary).put("rating",rating).put("year",year).put("remarks",remarks).put("category",category); } catch(JSONException e) { throw new IllegalStateException(e); }
+            try { j.put("title",title).put("url",url).put("group",group).put("source",source).put("sourceName",sourceName).put("vodId",vodId).put("live",live).put("webpage",webpage).put("headers",new JSONObject(headers)).put("poster",poster).put("summary",summary).put("rating",rating).put("year",year).put("remarks",remarks).put("category",category); } catch(JSONException e) { throw new IllegalStateException(e); }
             return j;
         }
         public static Item from(JSONObject j) {
             Item i=new Item(); i.title=j.optString("title"); i.url=j.optString("url"); i.group=j.optString("group");
             i.source=j.optString("source");i.sourceName=j.optString("sourceName");i.vodId=j.optString("vodId");i.live=j.optBoolean("live");
+            i.webpage=j.optBoolean("webpage");
             i.poster=j.optString("poster");i.summary=j.optString("summary");i.rating=j.optString("rating");i.year=j.optString("year");i.remarks=j.optString("remarks");i.category=j.optString("category");
             JSONObject h=j.optJSONObject("headers");if(h!=null)for(Iterator<String> k=h.keys();k.hasNext();){String key=k.next();i.headers.put(key,h.optString(key));}return i;
         }
@@ -82,8 +85,12 @@ public final class Catalog {
         JSONObject data=new JSONObject(json);JSONArray list=data.optJSONArray("list");if(list==null||list.length()==0)throw new JSONException("未获取到影片详情");
         JSONObject v=list.getJSONObject(0);String[] groups=v.optString("vod_play_url").split("\\$\\$\\$");String[] names=v.optString("vod_play_from").split("\\$\\$\\$");
         LinkedHashMap<String,List<Item>> result=new LinkedHashMap<>();
-        for(int g=0;g<groups.length;g++){List<Item> items=new ArrayList<>();for(String ep:groups[g].split("#")){int split=ep.indexOf('$');String u=httpUrl(split>=0?ep.substring(split+1):ep,null);if(u==null)continue;Item i=new Item();i.title=v.optString("vod_name")+" · "+(split>=0?ep.substring(0,split):"正片");i.url=u;i.poster=v.optString("vod_pic");i.summary=v.optString("vod_content");i.year=v.optString("vod_year");i.vodId=v.optString("vod_id");i.source=source;i.sourceName=sourceName;items.add(i);if(items.size()==500)break;}if(!items.isEmpty())result.put((g<names.length&&!names[g].isEmpty()?names[g]:"线路 "+(g+1)),items);}
-        if(result.isEmpty())throw new JSONException("此源没有可直接播放的地址（不支持网页解析线路）");
+        for(int g=0;g<groups.length;g++){List<Item> items=new ArrayList<>();for(String ep:groups[g].split("#")){int split=ep.indexOf('$');String u=httpUrl(split>=0?ep.substring(split+1):ep,null);if(u==null)continue;Item i=new Item();i.title=v.optString("vod_name")+" · "+(split>=0?ep.substring(0,split):"正片");i.url=u;
+                // 没有媒体扩展名的地址基本都是「网页分享页」（量子 / 非凡 / 光速 / 极速 …），
+                // 播放前由 ShareResolver 解析成 m3u8；这里只做标记，不在这里发网络请求 ——
+                // 一次要取几百集，逐集解析会把详情页拖死。
+                i.webpage=!ShareResolver.isMedia(u);i.poster=v.optString("vod_pic");i.summary=v.optString("vod_content");i.year=v.optString("vod_year");i.vodId=v.optString("vod_id");i.source=source;i.sourceName=sourceName;items.add(i);if(items.size()==500)break;}if(!items.isEmpty())result.put((g<names.length&&!names[g].isEmpty()?names[g]:"线路 "+(g+1)),items);}
+        if(result.isEmpty())throw new JSONException("此源没有可播放的地址（连网页分享页也没取到）");
         // CMS providers often put their HTML player before the actual media route.
         // Keep extensionless streams as fallbacks, but never select them ahead of known media.
         LinkedHashMap<String,List<Item>> ordered=new LinkedHashMap<>();
