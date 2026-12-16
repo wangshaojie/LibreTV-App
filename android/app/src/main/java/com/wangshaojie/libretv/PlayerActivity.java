@@ -84,7 +84,7 @@ public final class PlayerActivity extends Activity {
     // 手机端手势：单指横向拖动调进度，拖动时显示目标时间气泡
     private float touchDownX,touchDownY;private long touchDownAt;private boolean scrubbing;private long scrubBase;
 
-    @Override public void onCreate(Bundle b){super.onCreate(b);store=new Store(this);if(Ui.tv(this))setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    @Override public void onCreate(Bundle b){super.onCreate(b);LibreTvApplication.scene="player";store=new Store(this);if(Ui.tv(this))setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         try{String file=getIntent().getStringExtra("playlistFile");JSONArray a=new JSONArray(file==null?getIntent().getStringExtra("items"):Playback.read(this,file));for(int n=0;n<a.length();n++)items.add(Catalog.Item.from(a.getJSONObject(n)));index=Math.max(0,Math.min(items.size()-1,getIntent().getIntExtra("index",0)));if(items.isEmpty())throw new Exception();}catch(Exception e){finish();return;}
         resume=store.position(items.get(index).url);build();setContentView(root);immersive();
         // 缓冲提示靠轮询播放状态（这台设备上的 media3 不派发加载态回调）
@@ -450,14 +450,23 @@ public final class PlayerActivity extends Activity {
         if(resolver==null)resolver=Executors.newSingleThreadExecutor();
         try{
             resolver.execute(()->{
-                final ShareResolver.Result result=ShareResolver.resolve(page);
+                // 解析线程上任何未捕获异常都会让整个应用闪退（Android 上后台线程崩了也照样死进程），
+                // 所以这里连 Error 一起兜住，最坏结果只是「这条线路解析失败」。
+                ShareResolver.Result parsed;
+                try{parsed=ShareResolver.resolve(page);}
+                catch(Throwable e){parsed=ShareResolver.fail(e.getClass().getSimpleName());}
+                final ShareResolver.Result result=parsed;
                 ui.post(()->{
                     if(isFinishing()||isDestroyed())return;
                     if(page.equals(resolvingPage))resolvingPage="";
                     if(result.ok()){
                         // 换成直链后清掉标记：本次会话里再切回这一集就不会重复解析
-                        item.url=result.url;item.webpage=false;prepare();
+                        item.url=result.url;item.webpage=false;
+                        // 解析是异步的，回来时用户可能已经切到别的集了。
+                        // 只有当前播放的还是这一集才重新 prepare，否则会把刚切过去的那一集抢回来。
+                        if(stillCurrent(item))prepare();
                     }else{
+                        if(!stillCurrent(item))return;
                         connecting=false;
                         setStatus("这条线路是网页播放页，解析失败："+result.error+"\n可以按「重试」再试一次，或返回详情换一条线路。");
                         showErrorActions();showPanel(true);endBuffering();
@@ -468,6 +477,10 @@ public final class PlayerActivity extends Activity {
             resolvingPage="";connecting=false;
             setStatus("解析线程已关闭，请返回后重试");
         }
+    }
+    /** 解析回来时，当前播放的还是不是这一集（用户可能已经切走或列表已换）。 */
+    private boolean stillCurrent(Catalog.Item item){
+        return index>=0&&index<items.size()&&items.get(index)==item;
     }
     private boolean decodeFailure(PlaybackException e){int code=e.errorCode;return code==PlaybackException.ERROR_CODE_DECODING_FAILED||code==PlaybackException.ERROR_CODE_DECODER_INIT_FAILED||code==PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED||code==PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES;}
     private void handleError(PlaybackException e){

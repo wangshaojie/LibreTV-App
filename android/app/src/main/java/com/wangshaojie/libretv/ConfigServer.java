@@ -49,10 +49,22 @@ final class ConfigServer {
     private int port;
 
     ConfigServer(Host host) {
+        this(host, null);
+    }
+
+    /**
+     * token 由调用方给定时可以跨实例复用 —— 页面在 onPause 里关服务、回来再开，
+     * 浏览器上那个已经打开的控制台不能因此变成「页面已过期」。
+     */
+    ConfigServer(Host host, String token) {
         this.host = host;
         // 随机口令：防止同网段的其它网页偷偷往这个服务提交表单（浏览器跨域 POST 也带不上这个头）
-        this.token = Long.toHexString(System.nanoTime()) + Integer.toHexString((int) (Math.random() * 0xFFFFFF));
+        this.token = token != null && !token.isEmpty()
+                ? token
+                : Long.toHexString(System.nanoTime()) + Integer.toHexString((int) (Math.random() * 0xFFFFFF));
     }
+
+    String token() { return token; }
 
     int port() { return port; }
     boolean running() { return running; }
@@ -69,6 +81,10 @@ final class ConfigServer {
                 server = candidate;
                 port = p;
             } catch (IOException e) {
+                try { candidate.close(); } catch (IOException ignored) { }
+            } catch (RuntimeException e) {
+                // 某些定制 ROM / 电视固件会在 bind 上抛 SecurityException，
+                // 那是这一个端口不行，换下一个，不代表整个服务起不来
                 try { candidate.close(); } catch (IOException ignored) { }
             }
         }
@@ -87,13 +103,24 @@ final class ConfigServer {
         return port;
     }
 
+    /**
+     * 停止监听。
+     *
+     * 关掉 socket 之后等 accept 线程退出一小会儿：下一次 start() 通常就在
+     * 几百毫秒之后（页面重建），端口还没被内核释放的话 bind 会失败、
+     * 用户看到的地址就会莫名其妙换一个端口。最多等 200 ms，等不到也继续。
+     */
     synchronized void stop() {
         running = false;
         if (socket != null) {
             try { socket.close(); } catch (IOException ignored) { }
             socket = null;
         }
+        Thread waiting = acceptor;
         acceptor = null;
+        if (waiting != null) {
+            try { waiting.join(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
     }
 
     private void acceptLoop(ServerSocket server) {
@@ -106,9 +133,14 @@ final class ConfigServer {
                 continue;
             }
             final Socket connection = client;
-            Thread worker = new Thread(() -> handle(connection), "config-request");
-            worker.setDaemon(true);
-            worker.start();
+            try {
+                Thread worker = new Thread(() -> handle(connection), "config-request");
+                worker.setDaemon(true);
+                worker.start();
+            } catch (Throwable e) {
+                // 线程起不来（极端内存压力）只影响这一个请求，不能让监听线程死掉
+                try { connection.close(); } catch (IOException ignored) { }
+            }
         }
     }
 
@@ -177,8 +209,10 @@ final class ConfigServer {
             } else {
                 respond(client, 404, "text/plain; charset=utf-8", utf8("找不到页面"));
             }
-        } catch (Exception ignored) {
-            // 单个连接出错不影响服务，浏览器刷新一下就好
+        } catch (Throwable ignored) {
+            // 单个连接出错不影响服务，浏览器刷新一下就好。
+            // 这里连 Error 一起吞：请求线程上任何未捕获异常都会让整个应用闪退，
+            // 而一个坏请求（半截报文、超大头）绝不值得把用户正在看的界面一起带走。
         } finally {
             try { client.close(); } catch (IOException ignored) { }
         }

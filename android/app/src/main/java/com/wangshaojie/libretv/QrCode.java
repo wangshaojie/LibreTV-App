@@ -60,7 +60,13 @@ final class QrCode {
         return pixels;
     }
 
-    /** 画成 Bitmap；生成失败返回 null，调用方按「没有二维码」处理。 */
+    /**
+     * 画成 Bitmap；任何失败都返回 null，调用方按「没有二维码」处理。
+     *
+     * 这里刻意 catch Throwable 而不是 Exception：二维码只是锦上添花，
+     * 万一 zxing 因为混淆、缺类（NoClassDefFoundError）或图片过大（OutOfMemoryError）
+     * 出问题，也绝不能让整个「源管理」页面跟着崩掉。
+     */
     static Bitmap bitmap(String text, int sizePx) {
         try {
             int[] dim = new int[1];
@@ -68,7 +74,7 @@ final class QrCode {
             Bitmap bitmap = Bitmap.createBitmap(dim[0], dim[0], Bitmap.Config.ARGB_8888);
             bitmap.setPixels(pixels, 0, dim[0], 0, 0, dim[0], dim[0]);
             return bitmap;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             return null;
         }
     }

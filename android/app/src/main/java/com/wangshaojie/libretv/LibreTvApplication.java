@@ -14,6 +14,13 @@ import java.util.Date;
 public final class LibreTvApplication extends Application {
     /** 崩溃现场落盘位置：应用私有目录，不需要任何权限，卸载即清除。 */
     private static final String CRASH_FILE="crash.log";
+    /**
+     * 当前所在界面（page:xxx / player / detail）。
+     *
+     * 崩溃堆栈只说明「哪一行炸了」，说不清「用户当时在哪一屏」——
+     * 而很多崩溃只在特定页面成立。多记这一行，回传日志时就能少猜一半。
+     */
+    static volatile String scene="";
     @Override public void onCreate(){
         super.onCreate();
         // 先装崩溃记录器，再做别的初始化 —— 越早装上，越可能记到真正的第一现场。
@@ -39,6 +46,8 @@ public final class LibreTvApplication extends Application {
         Thread.setDefaultUncaughtExceptionHandler((thread,error)->{
             try(PrintWriter writer=new PrintWriter(new OutputStreamWriter(new FileOutputStream(new File(context.getFilesDir(),CRASH_FILE),false),"UTF-8"))){
                 writer.println(new Date().toString());
+                writer.println("scene: "+(scene==null||scene.isEmpty()?"unknown":scene));
+                writer.println("thread: "+thread.getName());
                 writer.println(error.toString());
                 for(StackTraceElement frame:error.getStackTrace())writer.println("\tat "+frame);
                 Throwable cause=error.getCause();while(cause!=null){writer.println("Caused by: "+cause);for(StackTraceElement frame:cause.getStackTrace())writer.println("\tat "+frame);cause=cause.getCause();}
