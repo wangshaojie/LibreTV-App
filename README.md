@@ -2,6 +2,8 @@
 
 # 静观 TV
 
+#### 本仓库fork自 https://github.com/wangshaojie/LibreTV-App 并在软件功能上做了小幅度改动，相关说明以该仓库为准
+
 ### 把 LibreTV 装进你的手机和电视 —— 原生客户端、免安装、数据只留在本机
 
 [![Stars](https://img.shields.io/github/stars/wangshaojie/LibreTV-App?style=flat-square&label=Stars&color=40dec2)](https://github.com/wangshaojie/LibreTV-App/stargazers)
