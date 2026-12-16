@@ -1,0 +1,64 @@
+name: Build APK (no signing required)
+
+# 只做一件事：不配置任何签名密钥，也一定能出可安装的 APK。
+# 产物是 debug 签名（自签名，能直接装、能覆盖安装同名 debug 版），适合先验证功能。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+
+      - name: Android SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
+
+      # 单元测试失败不拦 APK：这一步只是记录，出包优先
+      - name: Unit test
+        continue-on-error: true
+        run: gradle -p android --no-daemon testDebugUnitTest
+
+      - name: Build debug APK
+        run: gradle -p android --no-daemon assembleDebug
+
+      - name: Collect and verify
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/debug/app-debug.apk out/LibreTV-App-v2.0.24-universal-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose out/LibreTV-App-v2.0.24-universal-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging out/LibreTV-App-v2.0.24-universal-debug.apk | head -6
+          cd out && sha256sum *.apk > SHA256SUMS.txt
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LibreTV-App-debug-apk
+          path: out/
+          if-no-files-found: error
+
+      - name: Upload build reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-reports
+          path: |
+            android/app/build/reports/
+            android/build/reports/
