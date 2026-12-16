@@ -17,6 +17,7 @@ import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.ui.PlayerView;
 import org.json.*;
 import java.util.*;
+import java.util.concurrent.*;
 
 /**
  * 播放页。
@@ -39,6 +40,10 @@ import java.util.*;
 @androidx.media3.common.util.UnstableApi
 public final class PlayerActivity extends Activity {
     private ExoPlayer player;private PlayerView video;private Store store;private List<Catalog.Item> items=new ArrayList<>();private int index;
+    /** 网页分享页的解析线程：一个就够，解析是按集串行发生的。 */
+    private ExecutorService resolver;
+    /** 正在解析的分享页地址：防止重试 / onStart 把同一个页面解析两遍。 */
+    private String resolvingPage="";
     private FrameLayout root;private LinearLayout titleBar,panel;private TextView title,status,osd,clock;private SeekBar seek;private Button playButton,prevButton,nextButton;
     // 电视端的两行控制区：上行是进度条，下行是按钮。
     // 焦点要在两行之间搬，API 21 上没有 View.setNextFocusUp/Down（那是 API 26 才有的），
@@ -411,6 +416,9 @@ public final class PlayerActivity extends Activity {
         if(prevButton!=null)prevButton.setContentDescription(item.live?"上一台":"上一集");
         if(nextButton!=null)nextButton.setContentDescription(item.live?"下一台":"下一集");
         setStatus("正在连接…");
+        // 网页分享页（量子 / 非凡 / 光速 / 极速 / 金鹰 / 新浪 …）先解析成真实 m3u8。
+        // 解析要抓 HTML 再逐个候选探活，放在后台线程做，解析完再回到这里走正常流程。
+        if(item.webpage&&!item.live&&ShareResolver.maybePage(item.url)){resolveThenPrepare(item);return;}
         Map<String,String> headers=new LinkedHashMap<>(item.headers);String ua=headers.remove("User-Agent");
         DefaultHttpDataSource.Factory http=new DefaultHttpDataSource.Factory().setUserAgent(ua==null?"LibreTV-App/1.0 Android":ua).setAllowCrossProtocolRedirects(true).setConnectTimeoutMs(12000).setReadTimeoutMs(20000).setDefaultRequestProperties(headers);
         MediaItem.Builder media=new MediaItem.Builder().setUri(item.url);String path=item.url.toLowerCase(Locale.ROOT).split("\\?")[0];if(path.endsWith(".m3u8"))media.setMimeType(MimeTypes.APPLICATION_M3U8);
@@ -426,6 +434,40 @@ public final class PlayerActivity extends Activity {
         // It fades away on its own once playback starts.
         if(!reconnecting){connecting=true;showPanel(false);}
         logFocus("prepare");
+    }
+    /**
+     * 解析网页分享页，成功后把这一集的地址换成直链再重新走 prepare。
+     *
+     * 失败时留在播放页并给出「重试」入口，不直接退出：不少源只是临时抽风，
+     * 让用户按一下重试，比退回详情页再点进来快得多。
+     */
+    private void resolveThenPrepare(Catalog.Item item){
+        final String page=item.url;
+        if(page==null||page.equals(resolvingPage))return;
+        resolvingPage=page;
+        setStatus("正在解析网页线路…");
+        connecting=true;showPanel(false);
+        if(resolver==null)resolver=Executors.newSingleThreadExecutor();
+        try{
+            resolver.execute(()->{
+                final ShareResolver.Result result=ShareResolver.resolve(page);
+                ui.post(()->{
+                    if(isFinishing()||isDestroyed())return;
+                    if(page.equals(resolvingPage))resolvingPage="";
+                    if(result.ok()){
+                        // 换成直链后清掉标记：本次会话里再切回这一集就不会重复解析
+                        item.url=result.url;item.webpage=false;prepare();
+                    }else{
+                        connecting=false;
+                        setStatus("这条线路是网页播放页，解析失败："+result.error+"\n可以按「重试」再试一次，或返回详情换一条线路。");
+                        showErrorActions();showPanel(true);endBuffering();
+                    }
+                });
+            });
+        }catch(RejectedExecutionException e){
+            resolvingPage="";connecting=false;
+            setStatus("解析线程已关闭，请返回后重试");
+        }
     }
     private boolean decodeFailure(PlaybackException e){int code=e.errorCode;return code==PlaybackException.ERROR_CODE_DECODING_FAILED||code==PlaybackException.ERROR_CODE_DECODER_INIT_FAILED||code==PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED||code==PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES;}
     private void handleError(PlaybackException e){
@@ -1068,5 +1110,5 @@ public final class PlayerActivity extends Activity {
      * 所以这里用「面板是否真的可见」判断，connecting 不参与。
      */
     @Override public boolean onKeyUp(int key,KeyEvent event){if(key==KeyEvent.KEYCODE_BACK){if(fullscreen){exitFullscreen();return true;}if(panelVisible()){hidePanel();return true;}finish();return true;}return super.onKeyUp(key,event);}
-    @Override protected void onDestroy(){String file=getIntent().getStringExtra("playlistFile");if(isFinishing()&&file!=null&&file.startsWith("play-")&&!file.contains("/"))new java.io.File(getCacheDir(),file).delete();super.onDestroy();}
+    @Override protected void onDestroy(){if(resolver!=null){resolver.shutdownNow();resolver=null;}String file=getIntent().getStringExtra("playlistFile");if(isFinishing()&&file!=null&&file.startsWith("play-")&&!file.contains("/"))new java.io.File(getCacheDir(),file).delete();super.onDestroy();}
 }
