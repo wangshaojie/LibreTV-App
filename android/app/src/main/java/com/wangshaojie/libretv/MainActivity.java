@@ -59,6 +59,32 @@ public final class MainActivity extends Activity {
     /** 配置服务的访问地址 / 启动失败原因；null 表示正在启动 */
     private String configAddress,configProblem;
     private boolean configStarting;
+    private long configStartAt;
+    /**
+     * 启动彻底失败后不再自动重试。
+     *
+     * 失败分支会重建页面，而重建又会调 ensureConfigServer：没有这道闸，
+     * 「启动失败 → 重建 → 再启动」会一直循环，电视上表现为页面反复闪。
+     * 交给用户点「重试」再放开。
+     */
+    private boolean configGaveUp;
+    /**
+     * 订阅同步、配置服务启动的专用线程。
+     *
+     * 不能用 workers：workers 里的任务都记在 tasks 上，每次 reset() 都会 cancel(true)。
+     * 网页端点一次「立即更新」，紧接着 onChanged() 就重建页面，刚提交的同步任务
+     * 立刻被中断；Android 在 socket 读上检查到中断会抛 InterruptedIOException("thread interrupted")，
+     * 界面上显示成「失败：thread interrupted」。电视上点按钮不经过 onChanged，所以没有这个问题。
+     * 这条线程上的任务只在页面销毁时优雅关闭（shutdown，不中断）。
+     */
+    private final ExecutorService syncTasks=Executors.newSingleThreadExecutor();
+    /**
+     * 配置服务启动专用线程。
+     *
+     * 和 syncTasks 分开：订阅同步动辄等十几秒超时，若共用一条线程，
+     * 进页面时「正在启动配置服务…」会一直排在那次同步后面，二维码迟迟不出来。
+     */
+    private final ExecutorService configTasks=Executors.newSingleThreadExecutor();
     /**
      * 片源列表的互斥锁。
      *
@@ -775,11 +801,18 @@ public final class MainActivity extends Activity {
      */
     private void ensureConfigServer(){
         if(configServer!=null&&configServer.running()){configAddress=configServer.address();configStarting=false;return;}
-        if(configStarting)return;
-        configStarting=true;configAddress=null;configProblem=null;
+        if(configGaveUp)return;
+        if(configStarting){
+            // 启动任务万一被丢掉，configStarting 会永久为 true，页面上就永远停在「正在启动配置服务…」。
+            // 超过 8 秒还没结果一律视为卡住，允许重来一次。
+            if(System.currentTimeMillis()-configStartAt<8000)return;
+            configStarting=false;
+        }
+        configStarting=true;configStartAt=System.currentTimeMillis();configAddress=null;configProblem=null;
         final String token=configToken();
         try{
-        tasks.add(workers.submit(()->{
+        // 同样不受 reset() 影响：页面重建时不能把正在 bind 端口的任务掐掉。
+        configTasks.submit(()->{
             ConfigServer created=null;String address=null,problem=null;
             try{
                 created=new ConfigServer(configHost,token);
@@ -796,6 +829,9 @@ public final class MainActivity extends Activity {
                 boolean alive=!isFinishing()&&!isDestroyed();
                 boolean wanted=alive&&(page.equals("sources")||page.equals("subs"));
                 if(server==null||addr==null){
+                    configGaveUp=true;
+                    // 手上已经有一个在跑的服务，就别被这次失败的兜底重试抹掉
+                    if(configServer!=null&&configServer.running())return;
                     configServer=null;configAddress=null;
                     if(wanted){
                         configProblem=fail==null?"配置服务启动失败":fail;
@@ -808,10 +844,15 @@ public final class MainActivity extends Activity {
                     try{server.stop();}catch(Throwable ignored){}
                     return;
                 }
+                if(configServer!=null&&configServer.running()){
+                    // 兜底重试和原任务撞在一起时会出现第二个监听：留先起来的那个，多出来的关掉
+                    try{server.stop();}catch(Throwable ignored){}
+                    return;
+                }
                 configServer=server;configAddress=addr;configProblem=null;
                 if(page.equals("sources"))sources();else subscriptions();
             });
-        }));
+        });
         }catch(RejectedExecutionException e){
             // 页面已经销毁：线程池关了，界面也不在了，安静收场
             configStarting=false;
@@ -819,36 +860,38 @@ public final class MainActivity extends Activity {
     }
     private void stopConfigServer(){
         ConfigServer running=configServer;
-        configServer=null;configAddress=null;configProblem=null;configStarting=false;
+        configServer=null;configAddress=null;configProblem=null;configStarting=false;configGaveUp=false;
         if(running!=null)try{running.stop();}catch(Throwable ignored){}
     }
     /**
-     * 配置页顶部那张卡：二维码 + 地址。
+     * 配置入口：一条紧凑横条（二维码 + 地址）。
      *
-     * 电视上把 IP 和端口念给手机听是最烦的一步，所以直接把地址做成二维码；
-     * 二维码按 4 个模块的静默区生成，扫不到时还能手输下面那行地址。
-     *
-     * 整张卡是「锦上添花」，任何一步出问题都只退化成一行提示 ——
-     * 绝不能让二维码把源管理这个主功能拖下水。
+     * 上一版是独立一整块卡片，电视上二维码 168dp、三行说明再加底部注释竖着堆在标题下面，
+     * 实测吃掉近半屏，而中间大片是空的。现在只留「扫码」和「地址」两件事：
+     * 二维码 150dp（电视，保证 3 米外还能扫）/ 64dp（手机），说明并进地址上下两行，
+     * 整条高度约 170dp，电视端由 headingWithConfig() 挪到标题右边，不再独占一行。
      */
     private LinearLayout configBanner(){
         LinearLayout card=Ui.panel(this);
         try{
-            card.addView(Ui.label(this,"用手机或电脑改配置",12,Ui.ACCENT));
-            card.addView(Ui.gap(this,8));
+            card.setPadding(Ui.dp(this,12),Ui.dp(this,10),Ui.dp(this,12),Ui.dp(this,10));
             ensureConfigServer();
             if(configStarting&&configAddress==null){
-                card.addView(Ui.label(this,"正在启动配置服务…",14,Ui.MUTED));
+                card.addView(Ui.label(this,"正在启动配置服务…",13,Ui.MUTED));
                 return card;
             }
             if(configAddress==null){
-                card.addView(Ui.label(this,configProblem==null?"配置服务暂不可用":configProblem,13,Ui.MUTED));
+                card.addView(Ui.label(this,configProblem==null?"配置服务暂不可用":configProblem,12,Ui.MUTED));
                 card.addView(Ui.gap(this,6));
-                card.addView(Ui.label(this,"不影响在电视上用遥控器改源。",12,Ui.MUTED));
+                card.addView(Ui.soft(this,"重试",()->{configGaveUp=false;configProblem=null;configStarting=false;
+                    if(page.equals("sources"))sources();else subscriptions();}));
                 return card;
             }
             String address=configAddress;
-            int size=Ui.dp(this,Ui.tv(this)?168:132);
+            boolean big=Ui.tv(this);
+            // 电视的 density 多数是 1.0，dp 就是屏幕像素，缩太小站在 3 米外就扫不动了。
+            // 150dp 在 1080p 电视上约占屏高 14%，比上一版的 168dp 卡（连说明共 ~300dp 高）小一半。
+            int size=Ui.dp(this,big?150:64);
             Bitmap code=QrCode.bitmap(address,size);
             LinearLayout line=Ui.row(this);
             if(code!=null){
@@ -856,30 +899,54 @@ public final class MainActivity extends Activity {
                 image.setImageBitmap(code);
                 image.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 image.setBackgroundColor(0xFFFFFFFF);
-                int pad=Ui.dp(this,6);
+                int pad=Ui.dp(this,4);
                 image.setPadding(pad,pad,pad,pad);
                 image.setOnClickListener(v->showQrDialog(address));
-                line.addView(image,new LinearLayout.LayoutParams(size,-2));
+                line.addView(image,new LinearLayout.LayoutParams(size,size));
             }
             LinearLayout words=Ui.column(this);
-            words.addView(Ui.label(this,"手机扫码直接打开",12,Ui.MUTED));
-            words.addView(Ui.gap(this,6));
-            TextView link=Ui.label(this,address,17,Ui.TEXT);
+            words.addView(Ui.label(this,big?"手机扫码改配置":"扫码改配置",11,Ui.ACCENT));
+            words.addView(Ui.gap(this,2));
+            TextView link=Ui.label(this,address,big?15:13,Ui.TEXT);
             link.setTextIsSelectable(true);
+            link.setSingleLine(true);
+            link.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
             words.addView(link);
-            words.addView(Ui.gap(this,6));
-            words.addView(Ui.label(this,"同一 Wi-Fi；扫不动就手输这行地址",12,Ui.MUTED));
+            words.addView(Ui.gap(this,2));
+            words.addView(Ui.label(this,"同一 Wi-Fi，扫不动就手输",11,Ui.MUTED));
             LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);
-            lp.setMargins(Ui.dp(this,14),0,0,0);
+            lp.setMargins(Ui.dp(this,10),0,0,0);
             line.addView(words,lp);
             card.addView(line);
-            card.addView(Ui.gap(this,8));
-            card.addView(Ui.label(this,"浏览器里可以成批增删片源和订阅；离开本页服务自动关闭。",12,Ui.MUTED));
         }catch(Throwable e){
             card.removeAllViews();
             card.addView(Ui.label(this,"配置入口暂不可用："+error(e),12,Ui.MUTED));
         }
         return card;
+    }
+    /**
+     * 标题 + 配置条。
+     *
+     * 电视屏很宽，标题右边本来就是一整片空白，把二维码塞进去正好；
+     * 手机屏窄，配置条仍然独占下一行，但已经是压扁后的高度。
+     */
+    private View headingWithConfig(String title){
+        TextView head=Ui.heading(this,title);
+        LinearLayout banner=configBanner();
+        if(!Ui.tv(this)){
+            LinearLayout box=Ui.column(this);
+            box.addView(head);
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);
+            lp.setMargins(0,Ui.dp(this,8),0,0);
+            box.addView(banner,lp);
+            return box;
+        }
+        LinearLayout bar=Ui.row(this);
+        bar.addView(head,new LinearLayout.LayoutParams(0,-2,1));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Ui.dp(this,400),-2);
+        lp.setMargins(Ui.dp(this,16),0,0,0);
+        bar.addView(banner,lp);
+        return bar;
     }
     /** 点二维码放大：电视挂在墙上、人站得远时用这个。 */
     private void showQrDialog(String address){
@@ -920,9 +987,7 @@ public final class MainActivity extends Activity {
         pushBack();reset("subs");
         List<String> subs=Subscriptions.urls(store);
         LinearLayout body=Ui.column(this);mainScroll=Ui.scroll(this,body);content.addView(mainScroll,new LinearLayout.LayoutParams(-1,0,1));
-        body.addView(Ui.heading(this,"在线订阅 · "+subs.size()));
-        body.addView(Ui.gap(this,10));
-        body.addView(configBanner());
+        body.addView(headingWithConfig("在线订阅 · "+subs.size()));
         body.addView(Ui.gap(this,12));
         body.addView(Ui.label(this,"填一个清单地址（LibreTV 清单 / TVBox 单仓 / 裸数组均可），启动时和每 6 小时自动拉取合并。订阅里删掉的源会同步移除。",13,Ui.MUTED));
         body.addView(Ui.gap(this,12));
@@ -987,7 +1052,9 @@ public final class MainActivity extends Activity {
         if(!manual&&!Subscriptions.due(store,System.currentTimeMillis()))return;
         if(manual)Ui.toast(this,"正在更新 "+subs.size()+" 个订阅…");
         try{
-        tasks.add(workers.submit(()->{
+        // 走 syncTasks 而不是 workers：workers 的任务都记在 tasks 上，reset() 会 cancel(true)。
+        // 局域网配置页点「立即更新」后紧接着就会重建页面，任务会被自己人打断。
+        syncTasks.submit(()->{
             int ok=0,failed=0;String last="";
             for(String url:subs){
                 try{ok+=applySubscription(url);}
@@ -1003,7 +1070,7 @@ public final class MainActivity extends Activity {
                 }
                 if(page.equals("subs"))subscriptions();else if(page.equals("sources"))sources();
             });
-        }));
+        });
         }catch(RejectedExecutionException e){
             if(manual)Ui.message(this,"订阅更新失败：页面已关闭");
         }
@@ -1019,7 +1086,11 @@ public final class MainActivity extends Activity {
     private void syncSubscription(String url,boolean announce){
         if(announce)Ui.toast(this,"正在更新订阅…");
         try{
-            tasks.add(workers.submit(()->{
+            // 同上：这一条必须跑在不受页面重建影响的线程上。
+            // 网页端点「立即更新」时，请求线程提交完任务就回 onChanged → reset()，
+            // 只要任务还在 workers 里就会被 cancel(true)：Android 在 socket 读上抛
+            // InterruptedIOException("thread interrupted")，界面上就成了「失败：thread interrupted」。
+            syncTasks.submit(()->{
                 int count=0;String issue=null;
                 try{count=applySubscription(url);}catch(Throwable e){issue=error(e);}
                 final int total=count;final String failure=issue;
@@ -1028,7 +1099,7 @@ public final class MainActivity extends Activity {
                     if(page.equals("subs"))subscriptions();else if(page.equals("sources"))sources();
                     if(announce)Ui.message(this,failure==null?"订阅已更新："+total+" 个源":"订阅更新失败："+failure);
                 });
-            }));
+            });
         }catch(RejectedExecutionException e){
             // 页面已经销毁、线程池已关闭：什么都不做，反正界面也不在了
             if(announce&&!isFinishing())Ui.message(this,"订阅更新失败："+error(e));
@@ -1054,7 +1125,7 @@ public final class MainActivity extends Activity {
         }
     }
     private void sources(){
-        pushBack();reset("sources");JSONArray array=store.array("sources");JSONObject health=store.object("source-health");content.addView(Ui.heading(this,"我的片源 · "+array.length()));content.addView(Ui.gap(this,10));content.addView(configBanner());content.addView(Ui.gap(this,10));LinearLayout tools=Ui.row(this);tools.addView(Ui.primary(this,"全部测活",()->ProbeActivity.launch(this,"sources")));tools.addView(Ui.soft(this,"添加源",()->editSource(-1)));tools.addView(Ui.soft(this,"订阅",this::subscriptions));tools.addView(Ui.soft(this,"官方清单",()->syncOfficialSources(true)));tools.addView(Ui.soft(this,"导入导出",this::transfer));HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.setHorizontalScrollBarEnabled(false);scroll.setTag("h:sourceTools");scroll.addView(tools);content.addView(scroll);ListView rows=new ListView(this);rows.setDivider(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));rows.setDividerHeight(Ui.dp(this,8));rows.setAdapter(new BaseAdapter(){public int getCount(){return array.length();}public Object getItem(int n){return array.optJSONObject(n);}public long getItemId(int n){return n;}
+        pushBack();reset("sources");JSONArray array=store.array("sources");JSONObject health=store.object("source-health");content.addView(headingWithConfig("我的片源 · "+array.length()));content.addView(Ui.gap(this,10));LinearLayout tools=Ui.row(this);tools.addView(Ui.primary(this,"全部测活",()->ProbeActivity.launch(this,"sources")));tools.addView(Ui.soft(this,"添加源",()->editSource(-1)));tools.addView(Ui.soft(this,"订阅",this::subscriptions));tools.addView(Ui.soft(this,"官方清单",()->syncOfficialSources(true)));tools.addView(Ui.soft(this,"导入导出",this::transfer));HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.setHorizontalScrollBarEnabled(false);scroll.setTag("h:sourceTools");scroll.addView(tools);content.addView(scroll);ListView rows=new ListView(this);rows.setDivider(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));rows.setDividerHeight(Ui.dp(this,8));rows.setAdapter(new BaseAdapter(){public int getCount(){return array.length();}public Object getItem(int n){return array.optJSONObject(n);}public long getItemId(int n){return n;}
             public View getView(int at,View old,ViewGroup parent){JSONObject source=array.optJSONObject(at);// 数组刚被浏览器端改短时 ListView 仍可能按旧位置要一行，这里必须挡住
                 if(source==null)return Ui.label(MainActivity.this,"",12,Ui.MUTED);JSONObject result=health.optJSONObject(source.optString("url"));LinearLayout card=Ui.panel(MainActivity.this);LinearLayout line=Ui.row(MainActivity.this);TextView name=Ui.label(MainActivity.this,source.optString("name"),17,Ui.TEXT);line.addView(name,new LinearLayout.LayoutParams(0,-2,1));line.addView(Ui.soft(MainActivity.this,source.optBoolean("enabled",true)?"已启用":"已停用",()->{try{source.put("enabled",!source.optBoolean("enabled",true));store.put("sources",array);sources();}catch(Exception ignored){}}));card.addView(line);String state=result==null?"未检测":result.optBoolean("ok")?"可连接 · "+result.optLong("millis")+" ms":"连接异常 · "+result.optString("error");card.addView(Ui.label(MainActivity.this,(source.optString("type").equals("live")?"直播 M3U":"点播 CMS")+"  ·  "+state,13,result==null?Ui.MUTED:result.optBoolean("ok")?Ui.ACCENT:Ui.BAD));card.addView(Ui.gap(MainActivity.this,8));TextView address=Ui.label(MainActivity.this,source.optString("url"),11,Ui.MUTED);address.setMaxLines(1);address.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);card.addView(address);LinearLayout actions=Ui.row(MainActivity.this);actions.addView(Ui.soft(MainActivity.this,"编辑",()->editSource(at)));actions.addView(Ui.soft(MainActivity.this,"更多",()->sourceOptions(at)));card.addView(actions);return card;}});content.addView(rows,new LinearLayout.LayoutParams(-1,0,1));status.setText("停用的源不会参与搜索、推荐或直播列表");
     }
@@ -1103,7 +1174,16 @@ public final class MainActivity extends Activity {
         UiDialog.confirm(this,"退出 静观 TV？","退出后将停止记录播放进度，正在播放的内容会中断。","继续浏览","退出应用",this::finish,true);
     }
     @Override protected void onPause(){stopConfigServer();super.onPause();}
-    @Override protected void onDestroy(){stopConfigServer();generation++;workers.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){
+        stopConfigServer();
+        generation++;
+        // workers 是界面任务，离开就断；syncTasks 上可能还有一次已经在跑的网络请求，
+        // 用 shutdown 让它自然收尾（shutdownNow 会在 socket 读上把它掐掉，订阅记录又被写成失败）。
+        workers.shutdownNow();
+        syncTasks.shutdown();
+        configTasks.shutdown();
+        super.onDestroy();
+    }
 
     /**
      * 电视端把初始焦点放在左侧导航，而不是搜索框。
