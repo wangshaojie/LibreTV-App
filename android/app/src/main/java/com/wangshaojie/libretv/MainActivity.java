@@ -704,7 +704,42 @@ public final class MainActivity extends Activity {
                 if(page.equals("sources"))sources();else if(page.equals("subs"))subscriptions();
             });
         }
+        /**
+         * 网页上传完 APK，立刻在电视上拉起系统安装界面。
+         *
+         * 这个方法跑在 HTTP 请求线程上，所以真正的 startActivity 要扔回界面线程；
+         * 但「有没有允许安装未知应用」这类判断能在当前线程做，好在浏览器里直接给出原因。
+         */
+        public String installPackage(File apk){
+            if(apk==null||!apk.isFile())return "安装包没有保存成功";
+            if(android.os.Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){
+                runOnUiThread(MainActivity.this::openUnknownSourceSettings);
+                return "电视还没允许本应用「安装未知应用」，已经在电视上打开对应设置，打开开关后再点一次上传";
+            }
+            final File packageFile=apk;
+            runOnUiThread(()->{
+                if(isFinishing()||isDestroyed())return;
+                Ui.toast(MainActivity.this,"正在打开安装界面…");
+                ApkInstaller.install(MainActivity.this,packageFile);
+            });
+            return null;
+        }
     };
+    /** 引导用户去打开「安装未知应用」：电视上这个开关默认是关的。 */
+    private void openUnknownSourceSettings(){
+        try{
+            Intent intent=new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                android.net.Uri.parse("package:"+getPackageName()));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        }catch(Throwable e){
+            try{
+                startActivity(new Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            }catch(Throwable ignored){
+                Ui.message(this,"请到 设置 → 安全 → 未知来源 里允许本应用安装");
+            }
+        }
+    }
 
     private String applySource(String op,JSONObject command)throws Exception{
         synchronized(SOURCES_LOCK){
@@ -815,7 +850,7 @@ public final class MainActivity extends Activity {
         configTasks.submit(()->{
             ConfigServer created=null;String address=null,problem=null;
             try{
-                created=new ConfigServer(configHost,token);
+                created=new ConfigServer(configHost,token,new File(getCacheDir(),"update"));
                 created.start();
                 address=created.address();
             }catch(Throwable e){

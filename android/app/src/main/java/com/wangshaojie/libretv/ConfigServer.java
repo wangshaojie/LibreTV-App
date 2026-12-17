@@ -4,7 +4,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -36,20 +40,31 @@ final class ConfigServer {
         String apply(JSONObject command);
         /** 数据变了，让界面重建一次。 */
         void onChanged();
+        /**
+         * 收到一个已经落盘的安装包。
+         *
+         * 返回 null 表示已交给系统安装器，否则是要显示给浏览器的错误文案。
+         * 用 default 实现，是为了让只测协议的测试替身不用跟着实现这个方法。
+         */
+        default String installPackage(File apk) { return "这一版还不支持在线上传安装包"; }
     }
 
     private static final int FIRST_PORT = 8899;
     private static final int MAX_BODY = 256 * 1024;
+    /** 安装包单独放宽：动辄几十 MB，但也不能让一个请求把电视的内存/磁盘写满。 */
+    private static final long MAX_PACKAGE = 200L * 1024 * 1024;
 
     private final Host host;
     private final String token;
+    /** 上传的安装包落盘位置；为 null 表示这一版不支持在线更新（不会注册 /api/upload）。 */
+    private final File updateDir;
     private ServerSocket socket;
     private Thread acceptor;
     private volatile boolean running;
     private int port;
 
     ConfigServer(Host host) {
-        this(host, null);
+        this(host, null, null);
     }
 
     /**
@@ -57,7 +72,12 @@ final class ConfigServer {
      * 浏览器上那个已经打开的控制台不能因此变成「页面已过期」。
      */
     ConfigServer(Host host, String token) {
+        this(host, token, null);
+    }
+
+    ConfigServer(Host host, String token, File updateDir) {
         this.host = host;
+        this.updateDir = updateDir;
         // 随机口令：防止同网段的其它网页偷偷往这个服务提交表单（浏览器跨域 POST 也带不上这个头）
         this.token = token != null && !token.isEmpty()
                 ? token
@@ -169,6 +189,17 @@ final class ConfigServer {
                 }
             }
             byte[] body = new byte[0];
+            String path = target;
+            int cut = path.indexOf('?');
+            if (cut >= 0) path = path.substring(0, cut);
+
+            // 上传安装包必须边收边写：几十 MB 读进内存会直接 OOM，
+            // 而且 MAX_BODY 那 256 KB 的限制对 APK 也不适用。
+            if (path.equals("/api/upload")) {
+                upload(client, in, method, length, headerToken);
+                return;
+            }
+
             if (length > 0) {
                 if (length > MAX_BODY) {
                     respond(client, 413, "text/plain; charset=utf-8", utf8("请求体过大"));
@@ -176,10 +207,6 @@ final class ConfigServer {
                 }
                 body = readBody(in, length);
             }
-
-            String path = target;
-            int cut = path.indexOf('?');
-            if (cut >= 0) path = path.substring(0, cut);
 
             if (path.equals("/") || path.equals("/index.html")) {
                 respond(client, 200, "text/html; charset=utf-8", utf8(page()));
@@ -215,6 +242,104 @@ final class ConfigServer {
             // 而一个坏请求（半截报文、超大头）绝不值得把用户正在看的界面一起带走。
         } finally {
             try { client.close(); } catch (IOException ignored) { }
+        }
+    }
+
+    /**
+     * 接收上传的安装包。
+     *
+     * 从 socket 直接读到磁盘，中途不攒内存；先写 .part，收满且校验通过才改名，
+     * 这样半截文件不会被当成安装包递出去。
+     */
+    private void upload(Socket client, InputStream in, String method, int length, String headerToken) throws IOException {
+        if (!method.equals("POST")) {
+            respond(client, 404, "text/plain; charset=utf-8", utf8("找不到页面"));
+            return;
+        }
+        if (headerToken == null || !headerToken.equals(token)) {
+            respondJson(client, 403, error("页面已过期，请刷新网页再操作"));
+            return;
+        }
+        if (updateDir == null) {
+            respondJson(client, 501, error("这一版还不支持在线上传安装包，请用 U 盘或 adb 安装"));
+            return;
+        }
+        if (length <= 0) {
+            respondJson(client, 400, error("没有收到文件内容"));
+            return;
+        }
+        if (length > MAX_PACKAGE) {
+            respondJson(client, 413, error("安装包超过 200 MB，请换用别的安装方式"));
+            return;
+        }
+        if (!updateDir.isDirectory() && !updateDir.mkdirs()) {
+            respondJson(client, 500, error("电视上无法创建缓存目录"));
+            return;
+        }
+
+        File part = new File(updateDir, "update.apk.part");
+        File saved = new File(updateDir, "update.apk");
+        long received = 0;
+        byte[] buffer = new byte[64 * 1024];
+        OutputStream out = new BufferedOutputStream(new FileOutputStream(part));
+        try {
+            while (received < length) {
+                int want = (int) Math.min(buffer.length, length - received);
+                int n = in.read(buffer, 0, want);
+                if (n < 0) break;
+                out.write(buffer, 0, n);
+                received += n;
+            }
+            out.flush();
+        } finally {
+            try { out.close(); } catch (IOException ignored) { }
+        }
+
+        if (received < length) {
+            try { part.delete(); } catch (Throwable ignored) { }
+            respondJson(client, 400, error("上传中断，只收到 " + (received / 1048576) + " MB，请重试"));
+            return;
+        }
+        // APK 本质是 ZIP，头两个字节必须是 PK。拦掉误传的图片、视频。
+        if (!looksLikeZip(part)) {
+            try { part.delete(); } catch (Throwable ignored) { }
+            respondJson(client, 400, error("这不是有效的 APK 文件"));
+            return;
+        }
+        if (saved.exists() && !saved.delete()) {
+            try { part.delete(); } catch (Throwable ignored) { }
+            respondJson(client, 500, error("旧的安装包删不掉，请重启一次应用再试"));
+            return;
+        }
+        if (!part.renameTo(saved)) {
+            try { part.delete(); } catch (Throwable ignored) { }
+            respondJson(client, 500, error("保存安装包失败，可能是存储空间不足"));
+            return;
+        }
+
+        String failure = host.installPackage(saved);
+        if (failure == null) {
+            String ok;
+            try {
+                ok = new JSONObject().put("ok", true).put("size", received).toString();
+            } catch (Exception e) {
+                ok = "{\"ok\":true}";
+            }
+            respondJson(client, 200, ok);
+        } else {
+            respondJson(client, 400, error(failure));
+        }
+    }
+
+    private static boolean looksLikeZip(File file) {
+        InputStream in = null;
+        try {
+            in = new FileInputStream(file);
+            return in.read() == 'P' && in.read() == 'K';
+        } catch (IOException e) {
+            return false;
+        } finally {
+            if (in != null) try { in.close(); } catch (IOException ignored) { }
         }
     }
 
@@ -316,6 +441,8 @@ final class ConfigServer {
         if (code == 403) return "Forbidden";
         if (code == 404) return "Not Found";
         if (code == 413) return "Payload Too Large";
+        if (code == 500) return "Internal Server Error";
+        if (code == 501) return "Not Implemented";
         return "OK";
     }
 
@@ -383,6 +510,9 @@ final class ConfigServer {
             + ".note{font-size:12px;color:#6e7480}"
             + ".note.bad{color:#c0524f}"
             + ".empty{color:#8b8f97;font-size:13px;padding:6px 0}"
+            + ".bar{height:6px;border-radius:999px;background:#eee9df;overflow:hidden;margin-top:10px}"
+            + ".bar>div{height:100%;width:0;background:#3f7d77;transition:width .2s}"
+            + "input[type=file]{padding:8px;background:#fbfaf6}"
             + "footer{max-width:880px;margin:18px auto 0;color:#8b8f97;font-size:12px}"
             + "</style></head><body>"
             + "<header><h1>静观 TV 配置</h1><p class=\"sub\">电视和这台设备要在同一个局域网。<br>"
@@ -400,6 +530,12 @@ final class ConfigServer {
             + "<div class=\"form\"><input id=\"sUrl\" placeholder=\"https://…/sources.json\" inputmode=\"url\" autocomplete=\"off\">"
             + "<div class=\"row\"><button class=\"primary\" onclick=\"addSub()\">添加订阅</button></div></div>"
             + "<div id=\"subs\"></div></section>"
+            + "<section class=\"card\"><h2>安装包更新</h2>"
+            + "<p class=\"note\">选一个 APK 传上去，电视会自己弹出安装界面；系统的确认框按一下遥控器的「安装」就行。</p>"
+            + "<div class=\"form\"><input type=\"file\" id=\"apk\" accept=\".apk,application/vnd.android.package-archive\"></div>"
+            + "<div class=\"row\"><button class=\"primary\" onclick=\"uploadApk()\">上传并安装</button></div>"
+            + "<div class=\"note\" id=\"upNote\">还没选择文件</div>"
+            + "<div class=\"bar\"><div id=\"upFill\"></div></div></section>"
             + "</main><footer>改动即时写入电视端，原界面里的配置照旧可用。</footer>"
             + "<script>"
             + "var TOKEN=\"__TOKEN__\",editing=null;"
@@ -461,6 +597,24 @@ final class ConfigServer {
             + "function syncSub(url){apply({op:'sub.sync',url:url}).then(function(ok){if(ok)setTimeout(load,2000);});}"
             + "function removeSub(url){if(!confirm('删除这个订阅？它带进来的源会一起移除，你手动加的源不受影响。'))return;"
             + "apply({op:'sub.remove',url:url});}"
+            // ---- 安装包上传：直接用 XHR 把文件当请求体发，边传边显示进度 ----
+            + "function mb(n){return (n/1048576).toFixed(1);}"
+            + "function uploadApk(){var input=document.getElementById('apk');"
+            + "var file=input.files&&input.files[0];"
+            + "if(!file){alert('先选择一个 APK 文件');return;}"
+            + "var note=document.getElementById('upNote'),fill=document.getElementById('upFill');"
+            + "var xhr=new XMLHttpRequest();xhr.open('POST','/api/upload');"
+            + "xhr.setRequestHeader('X-Config-Token',TOKEN);"
+            + "xhr.setRequestHeader('Content-Type','application/octet-stream');"
+            + "xhr.upload.onprogress=function(e){if(!e.lengthComputable)return;"
+            + "var p=Math.floor(e.loaded*100/e.total);fill.style.width=p+'%';"
+            + "note.textContent='正在上传 '+mb(e.loaded)+' / '+mb(e.total)+' MB（'+p+'%）';};"
+            + "xhr.onload=function(){var j={};try{j=JSON.parse(xhr.responseText);}catch(err){}"
+            + "if(j.ok){fill.style.width='100%';note.textContent='已上传 '+mb(file.size)+' MB，电视上正在打开安装界面';}"
+            + "else{fill.style.width='0';note.textContent='失败：'+(j.error||('HTTP '+xhr.status));}};"
+            + "xhr.onerror=function(){fill.style.width='0';"
+            + "note.textContent='上传中断：确认这台设备与电视在同一个 Wi-Fi，且电视没有离开配置页';};"
+            + "fill.style.width='0';note.textContent='准备上传 '+mb(file.size)+' MB…';xhr.send(file);}"
             // 列表每次重建都会换掉 DOM 节点，用事件委托挂在容器上，按钮才不会点空
             + "function pick(event){var node=event.target;while(node&&node.tagName!=='BUTTON'){node=node.parentNode;}return node;}"
             + "document.getElementById('sources').addEventListener('click',function(e){"

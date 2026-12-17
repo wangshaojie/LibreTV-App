@@ -1,0 +1,118 @@
+package com.wangshaojie.libretv;
+
+import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageInstaller;
+import android.net.Uri;
+import android.os.Build;
+import android.widget.Toast;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+
+/**
+ * 把网页上传上来的 APK 交给系统安装器。
+ *
+ * 两点要先说清楚：
+ * 1. 非系统签名的应用做不到静默安装，最后一定会弹系统的「是否安装」确认框，
+ *    遥控器按一下「安装」即可 —— 但省掉了拷 U 盘、找文件管理器的一整套动作。
+ * 2. 主路径用 {@link PackageInstaller}（Android 5.0 就有），它不依赖 content:// 授权，
+ *    国产电视 ROM 上更稳；万一被 ROM 禁掉，再退回传统的 ACTION_VIEW 安装界面。
+ */
+final class ApkInstaller {
+
+    /** 安装结果广播，对应的接收器在清单里声明。 */
+    static final String ACTION_RESULT = "com.wangshaojie.libretv.INSTALL_RESULT";
+    private static final String SESSION_NAME = "libretv-update.apk";
+
+    private ApkInstaller() { }
+
+    /** 开始安装。调用方负责放到界面线程。 */
+    static void install(Activity activity, File apk) {
+        if (apk == null || !apk.isFile()) {
+            Ui.message(activity, "安装包不见了，请重新上传");
+            return;
+        }
+        try {
+            if (session(activity, apk)) return;
+        } catch (Throwable e) {
+            android.util.Log.w("LibreTV-Install", "PackageInstaller 不可用，改用安装界面", e);
+        }
+        try {
+            legacy(activity, apk);
+        } catch (Throwable e) {
+            Ui.message(activity, "打开安装程序失败：" + e);
+        }
+    }
+
+    /**
+     * 走 PackageInstaller：把文件拷进会话再 commit。
+     *
+     * commit 要在 session.close() 之前调用，关掉之后再提交会抛异常。
+     */
+    private static boolean session(Activity activity, File apk) throws Exception {
+        PackageInstaller installer = activity.getPackageManager().getPackageInstaller();
+        PackageInstaller.SessionParams params =
+                new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        int id = installer.createSession(params);
+        PackageInstaller.Session session = installer.openSession(id);
+        try {
+            InputStream in = new FileInputStream(apk);
+            try {
+                OutputStream out = session.openWrite(SESSION_NAME, 0, apk.length());
+                try {
+                    byte[] buffer = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buffer)) != -1) out.write(buffer, 0, n);
+                    session.fsync(out);
+                } finally {
+                    try { out.close(); } catch (Exception ignored) { }
+                }
+            } finally {
+                try { in.close(); } catch (Exception ignored) { }
+            }
+            Intent result = new Intent(ACTION_RESULT).setPackage(activity.getPackageName());
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            // Android 12 起必须显式声明可变性：系统要往这个 intent 里回填状态
+            if (Build.VERSION.SDK_INT >= 31) flags |= PendingIntent.FLAG_MUTABLE;
+            PendingIntent pending = PendingIntent.getBroadcast(activity, id, result, flags);
+            session.commit(pending.getIntentSender());
+        } finally {
+            try { session.close(); } catch (Exception ignored) { }
+        }
+        return true;
+    }
+
+    /** 退路：用系统安装界面打开这个 APK。 */
+    private static void legacy(Activity activity, File apk) {
+        Uri uri = UpdateProvider.uriFor(apk);
+        Intent intent = new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        activity.startActivity(intent);
+    }
+
+    /** 安装结果：只在电视上弹一句，浏览器那边管不到（那边已经收到「已交给安装器」了）。 */
+    public static final class ResultReceiver extends BroadcastReceiver {
+        @Override public void onReceive(Context context, Intent intent) {
+            int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+            String message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+            String text;
+            if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                text = "请在电视上确认安装";
+            } else if (status == PackageInstaller.STATUS_SUCCESS) {
+                text = "安装完成";
+            } else {
+                text = "安装未完成" + (message == null || message.isEmpty() ? "" : "：" + message);
+            }
+            try {
+                Toast.makeText(context, text, Toast.LENGTH_LONG).show();
+            } catch (Throwable ignored) { }
+        }
+    }
+}
