@@ -47,6 +47,14 @@ final class ConfigServer {
          * 用 default 实现，是为了让只测协议的测试替身不用跟着实现这个方法。
          */
         default String installPackage(File apk) { return "这一版还不支持在线上传安装包"; }
+        /**
+         * 手机网页上提交了一个搜索词。
+         *
+         * 遥控器打一行字要按几十下，所以电视端搜索框一聚焦就挂个二维码出来，
+         * 手机上打完之后走这个回调，界面当场把词填进搜索框并搜。
+         * 同样是 default 实现：只测协议的替身不需要关心它。
+         */
+        default void typed(String text) { }
     }
 
     private static final int FIRST_PORT = 8899;
@@ -231,6 +239,28 @@ final class ConfigServer {
                 } else {
                     respondJson(client, 400, error(failure));
                 }
+            } else if (path.equals("/type")) {
+                respond(client, 200, "text/html; charset=utf-8", utf8(typePage()));
+            } else if (path.equals("/api/type") && method.equals("POST")) {
+                if (headerToken == null || !headerToken.equals(token)) {
+                    respondJson(client, 403, error("页面已过期，请刷新网页再输入"));
+                    return;
+                }
+                String text;
+                try {
+                    text = new JSONObject(new String(body, "UTF-8")).optString("q", "");
+                } catch (Exception e) {
+                    text = new String(body, "UTF-8");   // 兼容直接提交纯文本
+                }
+                text = text.trim();
+                if (text.length() == 0) {
+                    respondJson(client, 400, error("没有收到要搜索的内容"));
+                    return;
+                }
+                // 手机键盘上能打的东西没有上限，但电视那张搜索框塞不下 200 个字
+                if (text.length() > 80) text = text.substring(0, 80);
+                host.typed(text);
+                respondJson(client, 200, new JSONObject().put("ok", true).toString());
             } else if (path.equals("/favicon.ico")) {
                 respond(client, 204, "text/plain", new byte[0]);
             } else {
@@ -356,6 +386,11 @@ final class ConfigServer {
 
     private String page() {
         return HTML.replace("__TOKEN__", token).replace("__ADDRESS__", address());
+    }
+
+    /** 手机端输入页：只做一件事 —— 把打好的片名发回电视 */
+    private String typePage() {
+        return HTML_TYPE.replace("__TOKEN__", token);
     }
 
     String address() {
@@ -625,5 +660,56 @@ final class ConfigServer {
             + "var b=pick(e);if(!b||!b.getAttribute('data-act'))return;var url=b.getAttribute('data-url');"
             + "if(b.getAttribute('data-act')==='sync')syncSub(url);else removeSub(url);});"
             + "load();setInterval(load,15000);"
+            + "</script></body></html>";
+
+    /**
+     * 手机输入页：电视的搜索框一聚焦，就在输入框下面挂出这个页面的二维码。
+     *
+     * 只做一件事 —— 把手机上打好的词发回电视。不展示搜索结果、不跳转，
+     * 链路越短越不容易出错；提交成功就清空输入框并把词记进「最近」，方便接着换下一个。
+     */
+    private static final String HTML_TYPE =
+            "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+            + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">"
+            + "<title>输入片名 · 静观 TV</title><style>"
+            + ":root{color-scheme:light}*{box-sizing:border-box}"
+            + "body{margin:0;padding:22px;background:#f2f0ea;color:#22252b;"
+            + "font:16px/1.55 -apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif}"
+            + "h1{font-size:19px;margin:0 0 6px}"
+            + "p{margin:0 0 18px;color:#6e7480;font-size:13px}"
+            + "form{display:grid;gap:12px}"
+            + "input{width:100%;padding:14px;border:1px solid #e0dbd0;border-radius:12px;font:inherit;background:#fff;color:#22252b}"
+            + "input:focus{outline:2px solid #b7dcd6;border-color:#3f7d77}"
+            + "button{font:inherit;border:0;border-radius:12px;padding:15px;background:#3f7d77;color:#fff;font-weight:600}"
+            + "button:disabled{opacity:.55}"
+            + ".status{min-height:22px;font-size:13px;color:#3f7d77;padding-top:4px}"
+            + ".status.bad{color:#c0524f}"
+            + ".recent{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}"
+            + ".recent button{background:#fff;color:#2d5e5a;border:1px solid #e0dbd0;padding:9px 12px;font-weight:400;font-size:14px}"
+            + "</style></head><body>"
+            + "<h1>在手机上输入</h1>"
+            + "<p>电视上正等着你输入片名，点下面的按钮，电视会立刻开始搜索。可以连续提交，换一个词就再打一次。</p>"
+            + "<form id=\"f\" autocomplete=\"off\">"
+            + "<input id=\"q\" placeholder=\"电影、剧集或频道名\" autofocus enterkeyhint=\"search\">"
+            + "<button type=\"submit\" id=\"go\">在电视上搜索</button>"
+            + "</form><div class=\"status\" id=\"s\"></div><div class=\"recent\" id=\"r\"></div>"
+            + "<script>"
+            + "var TOKEN=\"__TOKEN__\";"
+            + "var input=document.getElementById('q'),status=document.getElementById('s'),go=document.getElementById('go');"
+            + "var recent=[];"
+            + "function render(){var box=document.getElementById('r');box.innerHTML='';"
+            + "recent.slice(0,8).forEach(function(word){var b=document.createElement('button');b.type='button';b.textContent=word;"
+            + "b.onclick=function(){input.value=word;send();};box.appendChild(b);});}"
+            + "function send(){var q=(input.value||'').trim();if(!q){input.focus();return;}"
+            + "go.disabled=true;status.className='status';status.textContent='发送中…';"
+            + "fetch('/api/type',{method:'POST',headers:{'Content-Type':'application/json','X-Config-Token':TOKEN},body:JSON.stringify({q:q})})"
+            + ".then(function(r){return r.json().then(function(j){return {ok:r.ok,body:j};});})"
+            + ".then(function(res){go.disabled=false;"
+            + "if(!res.ok){status.className='status bad';status.textContent=(res.body&&res.body.error)||'发送失败';return;}"
+            + "status.textContent='已发送：'+q;"
+            + "recent=[q].concat(recent.filter(function(x){return x!==q;}));render();"
+            + "input.value='';input.focus();})"
+            + ".catch(function(){go.disabled=false;status.className='status bad';status.textContent='连不上电视，确认手机和电视在同一个 Wi-Fi';});}"
+            + "document.getElementById('f').addEventListener('submit',function(e){e.preventDefault();send();});"
             + "</script></body></html>";
 }
