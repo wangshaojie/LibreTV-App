@@ -108,7 +108,14 @@ final class ApkInstaller {
             } else if (status == PackageInstaller.STATUS_SUCCESS) {
                 text = "安装完成";
             } else {
-                text = "安装未完成" + (message == null || message.isEmpty() ? "" : "：" + message);
+                // 签名冲突是最常见的「传上去装不上」：CI 每次重建 debug 签名时两个包签得不一样。
+                // 原生报错是一串英文常量，直接弹给用户看不懂，这里翻成人话。
+                String reason = message == null ? "" : message;
+                if (reason.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") || reason.contains("signatures")) {
+                    text = "覆盖安装失败：新包和电视上这版的签名不同，只能先卸载旧版再装";
+                } else {
+                    text = "安装未完成" + (reason.isEmpty() ? "" : "：" + reason);
+                }
             }
             try {
                 Toast.makeText(context, text, Toast.LENGTH_LONG).show();

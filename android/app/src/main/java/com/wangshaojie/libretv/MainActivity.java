@@ -185,15 +185,27 @@ public final class MainActivity extends Activity {
     /** 重建页面后把视觉状态还原回去 —— 用户返回时看到的还是刚才那一屏 */
     private void restoreSnapshot(){
         Snapshot s=snapshots.get(page);if(s==null)return;
-        if(query!=null&&s.term!=null&&!s.term.isEmpty()&&query.getText().length()==0)query.setText(s.term);
-        if(mainScroll!=null&&s.scrollY>0)mainScroll.post(()->mainScroll.scrollTo(0,s.scrollY));
-        if(list!=null&&s.listPosition>=0)list.post(()->list.setSelectionFromTop(s.listPosition,s.listTop));
-        for(Map.Entry<String,Integer> e:s.hScroll.entrySet()){
+        // 快照是「每个页面一个对象」，saveSnapshot 会就地改写它；而下面几个 post 都要到下一帧
+        // 才执行，那时再回头读 s.xxx 可能已经是新值甚至 null。2.0.25 就因此在源管理页崩过：
+        // 焦点 key 在排队期间被 focusedKey() 清成 null，findByDesc 收到 null 直接 NPE。
+        // 所以先一次性取成本地常量，排队期间不再回头看共享对象。
+        final String term=s.term;
+        final int scrollY=s.scrollY,listPosition=s.listPosition,listTop=s.listTop;
+        final Map<String,Integer> scrolls=new HashMap<>(s.hScroll);
+        final String focusKey=s.focusKey;
+        final View root=content;
+        if(query!=null&&term!=null&&!term.isEmpty()&&query.getText().length()==0)query.setText(term);
+        if(mainScroll!=null&&scrollY>0)mainScroll.post(()->mainScroll.scrollTo(0,scrollY));
+        if(list!=null&&listPosition>=0)list.post(()->list.setSelectionFromTop(listPosition,listTop));
+        for(Map.Entry<String,Integer> e:scrolls.entrySet()){
             int x=e.getValue();if(x<=0)continue;
-            View target=findByTag(content,e.getKey());
+            View target=findByTag(root,e.getKey());
             if(target instanceof HorizontalScrollView)((HorizontalScrollView)target).post(()->((HorizontalScrollView)target).scrollTo(x,0));
         }
-        if(s.focusKey!=null&&s.focusKey.length()>0)content.post(()->{View v=findByDesc(content,s.focusKey);if(v!=null)v.requestFocus();});
+        if(focusKey!=null&&focusKey.length()>0&&root!=null)root.post(()->{
+            View v=findByDesc(root,focusKey);
+            if(v!=null)v.requestFocus();
+        });
     }
     private String focusedKey(){
         View f=getWindow().getDecorView().findFocus();
@@ -211,7 +223,9 @@ public final class MainActivity extends Activity {
         return null;
     }
     private View findByDesc(View v,String desc){
-        if(desc.equals(v.getContentDescription())&&v.isFocusable())return v;
+        if(v==null||desc==null)return null;   // 防御：desc 为空时别再往下走，否则 desc.equals(...) 直接 NPE
+        CharSequence own=v.getContentDescription();
+        if(own!=null&&desc.contentEquals(own)&&v.isFocusable())return v;
         if(v instanceof ViewGroup){ViewGroup g=(ViewGroup)v;for(int n=0;n<g.getChildCount();n++){View r=findByDesc(g.getChildAt(n),desc);if(r!=null)return r;}}
         return null;
     }
@@ -997,7 +1011,9 @@ public final class MainActivity extends Activity {
             // 按确认打开放大后的二维码，方便站远了扫。
             Ui.focusable(card,this);
             card.setClickable(true);
-            card.setContentDescription("扫码打开配置页，地址 "+address);
+            // desc 用固定文案而不是拼地址：这个字符串会进焦点快照，
+            // 地址里的端口是会变的（8899 往下顺延），拼进去后页面重建就再也找不回同一个控件。
+            card.setContentDescription("扫码改配置");
             card.setBackground(Ui.focus());
             card.setOnClickListener(v->showQrDialog(address));
             // 青绿底上原来的青/灰字会糊成一片，聚焦时整组文字换白色系
