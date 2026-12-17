@@ -118,9 +118,22 @@ public final class MainActivity extends Activity {
     private boolean restoring;
     /** 初始焦点是否已经放到左侧导航（只做一次，避免从详情页返回时抢走恢复好的焦点） */
     private boolean focusInitialized,homeFocusSettled;
+    /**
+     * 快照里的焦点落在「还没画出来」的内容上时先记在这里。
+     *
+     * 首页的海报卡片要等片单请求回来才建，restoreSnapshot 那一刻根本找不到它 ——
+     * 于是焦点留在搜索框上，用户切页回来就发现「又回到顶部的输入框了」。
+     * 这里记下 key，等 posterRow() 把卡片画出来再对一次（见 applyPendingFocus）。
+     */
+    private String pendingFocus;
+    private long pendingFocusAt;
+    /** 列表的焦点位置同理：数据要多源回来才填满，等列表有了这么多项再落焦点 */
+    private int pendingListFocus=-1;
 
     private static final class Snapshot {
         int scrollY,listPosition,listTop;
+        /** 列表里的焦点位置；-1 表示上次焦点不在列表上（列表项没有 contentDescription，只能靠位置记） */
+        int listFocus=-1;
         String term,focusKey;
         final Map<String,Integer> hScroll=new HashMap<>();
     }
@@ -188,6 +201,7 @@ public final class MainActivity extends Activity {
         s.listTop=list==null?0:list.getTop();
         s.term=query==null?"":query.getText().toString();
         s.focusKey=focusedKey();
+        s.listFocus=list!=null&&list.hasFocus()?list.getSelectedItemPosition():-1;
         s.hScroll.clear();
         collectScroll(content,s.hScroll);
     }
@@ -201,10 +215,24 @@ public final class MainActivity extends Activity {
         final int scrollY=s==null?0:s.scrollY,listPosition=s==null?-1:s.listPosition,listTop=s==null?0:s.listTop;
         final Map<String,Integer> scrolls=s==null?new HashMap<String,Integer>():new HashMap<>(s.hScroll);
         final String focusKey=s==null?null:s.focusKey;
+        final int listFocus=s==null?-1:s.listFocus;
         final View root=content;
         if(query!=null&&term!=null&&!term.isEmpty()&&query.getText().length()==0)query.setText(term);
         if(mainScroll!=null&&scrollY>0)mainScroll.post(()->mainScroll.scrollTo(0,scrollY));
         if(list!=null&&listPosition>=0)list.post(()->list.setSelectionFromTop(listPosition,listTop));
+        // 列表里的焦点单独还原：列表项是运行时生成的、没有 contentDescription，
+        // 只认得出「第几项」。setSelection 会顺手把该项顶到第一行，
+        // 所以紧接着再把滚动位置压回去，最后才 requestFocus。
+        if(list!=null&&listFocus>=0){
+            pendingListFocus=listFocus;
+            list.post(()->{
+                if(list==null||list.getCount()<=listFocus)return;   // 还没数据：等 refresh() 里再落
+                pendingListFocus=-1;
+                list.setSelection(listFocus);
+                if(listPosition>=0)list.setSelectionFromTop(listPosition,listTop);
+                list.requestFocus();
+            });
+        }
         for(Map.Entry<String,Integer> e:scrolls.entrySet()){
             int x=e.getValue();if(x<=0)continue;
             View target=findByTag(root,e.getKey());
@@ -213,7 +241,9 @@ public final class MainActivity extends Activity {
         if(root==null)return;
         root.post(()->{
             View v=focusKey==null?null:findByDesc(root,focusKey);
-            if(v!=null){v.requestFocus();return;}
+            if(v!=null){v.requestFocus();pendingFocus=null;return;}
+            // 记在异步内容上（首页海报要等片单回来才建）：先挂着，画出来再对一次
+            rememberPendingFocus(focusKey);
             // 记不到、也找不到原来的焦点：只在内容区完全没有焦点时才兜底，
             // 用户已经自己走进内容区的话不要再抢。
             if(root.hasFocus())return;
@@ -258,6 +288,51 @@ public final class MainActivity extends Activity {
         View target=key==null?null:findByDesc(content,key);
         if(target!=null){target.requestFocus();return;}
         focusContentOrNav();
+    }
+    private void rememberPendingFocus(String key){
+        if(key==null||key.isEmpty()){pendingFocus=null;return;}
+        pendingFocus=key;
+        pendingFocusAt=System.currentTimeMillis();
+    }
+    /**
+     * 异步内容画出来了：如果快照里的焦点正是它，补一次 requestFocus。
+     *
+     * 只接管「焦点还停在搜索框」这一种情况 —— 用户已经自己按方向键走开了，
+     * 这时候再把焦点抢回来才是打扰。另外给 8 秒窗口，太久了同样视为用户已接管。
+     */
+    private void applyPendingFocus(){
+        String key=pendingFocus;
+        if(key==null)return;
+        if(System.currentTimeMillis()-pendingFocusAt>8000){pendingFocus=null;return;}
+        View target=findByDesc(content,key);
+        if(target==null)return;
+        View now=getWindow().getDecorView().findFocus();
+        if(now!=null&&now!=query)return;   // 用户已经自己挪过焦点
+        pendingFocus=null;
+        target.requestFocus();
+    }
+    /**
+     * 菜单键：把当前页拉回顶部。
+     *
+     * 长页面（首页、源管理、订阅）滚在 mainScroll 上，点播 / 直播是整块滚在列表里，
+     * 两条路都走。焦点如果还停在下方，按一下方向键系统又会把它拽回来，
+     * 所以顺手把焦点交给滚动容器里的第一个控件。
+     */
+    private boolean returnToTop(){
+        int slop=Ui.dp(this,4);
+        if(mainScroll!=null&&mainScroll.getScrollY()>slop){
+            mainScroll.smoothScrollTo(0,0);
+            if(mainScroll.hasFocus()){
+                View first=firstFocusable(mainScroll);
+                if(first!=null&&first!=mainScroll)first.requestFocus();
+            }
+            return true;
+        }
+        if(list!=null&&list.getFirstVisiblePosition()>0){
+            list.setSelectionFromTop(0,0);
+            return true;
+        }
+        return false;
     }
     private String focusedKey(){
         View f=getWindow().getDecorView().findFocus();
@@ -351,7 +426,9 @@ public final class MainActivity extends Activity {
         int token=generation;homeSection(body,"热门电影","movie",token,cover,featured,action);homeSection(body,"热播剧集","tv",token,null,null,null);body.addView(Ui.gap(this,20));status.setText("热门推荐 · 点击海报查找片源");
     }
     private LinearLayout section(LinearLayout parent,String name,Runnable more){parent.addView(Ui.gap(this,14));LinearLayout head=Ui.row(this);head.addView(Ui.heading(this,name),new LinearLayout.LayoutParams(0,-2,1));head.addView(Ui.link(this,"更多",more));parent.addView(head);LinearLayout box=Ui.column(this);sectionTitles.put(box,(TextView)head.getChildAt(0));parent.addView(box);return box;}
-    private void posterRow(LinearLayout box,String key,List<Catalog.Item> cards){box.removeAllViews();HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.setHorizontalScrollBarEnabled(false);scroll.setClipToPadding(false);scroll.setTag("h:"+key);LinearLayout row=Ui.row(this);row.setPadding(Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3),Ui.dp(this,8));int width=Ui.tv(this)?128:104;for(Catalog.Item item:cards){View card=Ui.poster(this,item,width,()->open(item));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Ui.dp(this,width),-2);lp.setMargins(0,0,Ui.dp(this,10),0);row.addView(card,lp);}scroll.addView(row);box.addView(scroll);}
+    private void posterRow(LinearLayout box,String key,List<Catalog.Item> cards){box.removeAllViews();HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.setHorizontalScrollBarEnabled(false);scroll.setClipToPadding(false);scroll.setTag("h:"+key);LinearLayout row=Ui.row(this);row.setPadding(Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3),Ui.dp(this,8));int width=Ui.tv(this)?128:104;for(Catalog.Item item:cards){View card=Ui.poster(this,item,width,()->open(item));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Ui.dp(this,width),-2);lp.setMargins(0,0,Ui.dp(this,10),0);row.addView(card,lp);}scroll.addView(row);box.addView(scroll);
+        // 卡片刚画出来：如果上次离开这页时焦点就在某一张上，这时候才能把它找回来
+        applyPendingFocus();}
     private void homeSection(LinearLayout body,String name,String type,int token,ImageView hero,TextView title,Button action){LinearLayout box=section(body,name,()->browse(type,"热门"));List<Catalog.Item> cached=store.cached(Discover.key(type,"热门"));if(!cached.isEmpty())posterRow(box,name,cached.subList(0,Math.min(12,cached.size())));else{LinearLayout skeleton=Ui.row(this);for(int n=0;n<3;n++){View placeholder=new View(this);placeholder.setBackground(Ui.shape(Ui.CHIP,0));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,160),1);lp.setMargins(Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3),0);skeleton.addView(placeholder,lp);}box.addView(skeleton);}
         tasks.add(workers.submit(()->{try{List<Catalog.Item> cards=Discover.load(store,type,"热门",0);runOnUiThread(()->{if(!current(token))return;posterRow(box,name,cards.subList(0,Math.min(12,cards.size())));TextView titleView=sectionTitles.get(box);if(titleView!=null)titleView.setText(!cards.isEmpty()&&!cards.get(0).source.isEmpty()?(type.equals("tv")?"剧集 · 最近更新":"电影 · 最近更新"):name);if(hero!=null&&!cards.isEmpty()){Catalog.Item first=cards.get(0);Images.load(this,first.poster,hero);title.setText(first.title);action.setText("找片源");action.setOnClickListener(v->open(first));}});}catch(Exception e){runOnUiThread(()->{if(!current(token)||!cached.isEmpty())return;box.removeAllViews();box.addView(Ui.label(this,"片单暂未加载成功，仍可直接搜索影片",14,Ui.MUTED));box.addView(Ui.soft(this,"重新加载",this::home));});}}));
     }
@@ -381,6 +458,8 @@ public final class MainActivity extends Activity {
         // 记下当前界面：万一这一步之后崩了，崩溃日志里就能看出用户在哪一屏
         LibreTvApplication.scene="page:"+next;
         page=next;content.removeAllViews();items.clear();shown.clear();grouped.clear();list=null;query=null;searchFieldView=null;searchAction=null;emptyTitle=null;emptyHint=null;group="全部分组";mainScroll=null;status.setText("");
+        // 上一页没落成的焦点恢复不能跨页生效
+        pendingFocus=null;pendingListFocus=-1;
         String selected=next.equals("live")?"live":next.equals("vod")?"vod":next.equals("home")||next.startsWith("catalog")?"home":"my";for(Map.Entry<String,Button> nav:navigation.entrySet())Ui.selectNav(nav.getValue(),nav.getKey().equals(selected));
         // 只有二级页面才显示顶栏：一级页面（首页 / 点播 / 直播 / 我的）是主导航，
         // 顶栏留着只会占掉一整行高度，把内容挤到首屏之外。
@@ -592,6 +671,22 @@ public final class MainActivity extends Activity {
         int position=list.getFirstVisiblePosition(),offset=list.getTop();
         ((BaseAdapter)list.getAdapter()).notifyDataSetChanged();
         if(position>0)list.post(()->list.setSelectionFromTop(position,offset));
+        applyPendingListFocus();
+    }
+    /**
+     * 数据到位后把列表焦点落回上次那一项。
+     *
+     * 只接管「焦点还停在搜索框 / 没有焦点」的情况：用户已经开始用方向键看结果了，
+     * 这时候再把焦点拽回旧位置就是打扰。
+     */
+    private void applyPendingListFocus(){
+        int target=pendingListFocus;
+        if(target<0||list==null||list.getCount()<=target)return;
+        View now=getWindow().getDecorView().findFocus();
+        if(now!=null&&now!=query&&!list.hasFocus()){pendingListFocus=-1;return;}
+        pendingListFocus=-1;
+        list.setSelection(target);
+        list.requestFocus();
     }
     private void createGrid(){PosterGrid grid=new PosterGrid(this);int width=(int)(getResources().getDisplayMetrics().widthPixels/getResources().getDisplayMetrics().density)-(Ui.tv(this)?210:32);int columns=Math.max(3,width/(Ui.tv(this)?150:112));grid.setNumColumns(columns);grid.setSelector(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));grid.setHorizontalSpacing(Ui.dp(this,8));grid.setVerticalSpacing(Ui.dp(this,12));grid.setClipToPadding(false);grid.setPadding(0,Ui.dp(this,8),0,Ui.dp(this,12));int cardWidth=Math.max(88,(width-(columns-1)*8)/columns);
         grid.setAdapter(new BaseAdapter(){public int getCount(){return shown.size();}public Object getItem(int p){return shown.get(p);}public long getItemId(int p){return p;}
@@ -868,7 +963,16 @@ public final class MainActivity extends Activity {
             return;
         }
         UiDialog.list(this,item.title,new String[]{"打开",store.favorite(item)?"取消收藏":"加入收藏"},-1,n->{if(n==0)open(item);else{store.toggleFavorite(item);Ui.toast(this,"收藏已更新");if(page.equals("favorites"))saved("favorites");else refresh();}});}
-    @Override public boolean onKeyDown(int key,KeyEvent e){if(key==KeyEvent.KEYCODE_MENU&&list!=null&&list.getSelectedItemPosition()>=0&&list.getSelectedItemPosition()<shown.size()){itemMenu(shown.get(list.getSelectedItemPosition()));return true;}return super.onKeyDown(key,e);}
+    @Override public boolean onKeyDown(int key,KeyEvent e){
+        // 用户自己开始按键了：等异步内容渲染再恢复的那个焦点别再抢了
+        if(key!=KeyEvent.KEYCODE_BACK){pendingFocus=null;pendingListFocus=-1;}
+        if(key==KeyEvent.KEYCODE_MENU){
+            // 已经翻到半截时，菜单键先干「回到顶部」这件事；到顶了才轮到列表项的收藏菜单
+            if(returnToTop())return true;
+            if(list!=null&&list.getSelectedItemPosition()>=0&&list.getSelectedItemPosition()<shown.size()){itemMenu(shown.get(list.getSelectedItemPosition()));return true;}
+        }
+        return super.onKeyDown(key,e);
+    }
     /**
      * 拉取官方片源清单并与本地源合并。
      *
