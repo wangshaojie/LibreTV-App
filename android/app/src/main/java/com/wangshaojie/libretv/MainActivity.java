@@ -1229,9 +1229,77 @@ public final class MainActivity extends Activity {
         }
     }
     private void sources(){
-        pushBack();reset("sources");JSONArray array=store.array("sources");JSONObject health=store.object("source-health");content.addView(headingWithConfig("我的片源 · "+array.length()));content.addView(Ui.gap(this,10));LinearLayout tools=Ui.row(this);tools.addView(Ui.primary(this,"全部测活",()->ProbeActivity.launch(this,"sources")));tools.addView(Ui.soft(this,"添加源",()->editSource(-1)));tools.addView(Ui.soft(this,"订阅",this::subscriptions));tools.addView(Ui.soft(this,"官方清单",()->syncOfficialSources(true)));tools.addView(Ui.soft(this,"导入导出",this::transfer));HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.setHorizontalScrollBarEnabled(false);scroll.setTag("h:sourceTools");scroll.addView(tools);content.addView(scroll);ListView rows=new ListView(this);rows.setDivider(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));rows.setDividerHeight(Ui.dp(this,8));rows.setAdapter(new BaseAdapter(){public int getCount(){return array.length();}public Object getItem(int n){return array.optJSONObject(n);}public long getItemId(int n){return n;}
-            public View getView(int at,View old,ViewGroup parent){JSONObject source=array.optJSONObject(at);// 数组刚被浏览器端改短时 ListView 仍可能按旧位置要一行，这里必须挡住
-                if(source==null)return Ui.label(MainActivity.this,"",12,Ui.MUTED);JSONObject result=health.optJSONObject(source.optString("url"));LinearLayout card=Ui.panel(MainActivity.this);LinearLayout line=Ui.row(MainActivity.this);TextView name=Ui.label(MainActivity.this,source.optString("name"),17,Ui.TEXT);line.addView(name,new LinearLayout.LayoutParams(0,-2,1));line.addView(Ui.soft(MainActivity.this,source.optBoolean("enabled",true)?"已启用":"已停用",()->{try{source.put("enabled",!source.optBoolean("enabled",true));store.put("sources",array);sources();}catch(Exception ignored){}}));card.addView(line);String state=result==null?"未检测":result.optBoolean("ok")?"可连接 · "+result.optLong("millis")+" ms":"连接异常 · "+result.optString("error");card.addView(Ui.label(MainActivity.this,(source.optString("type").equals("live")?"直播 M3U":"点播 CMS")+"  ·  "+state,13,result==null?Ui.MUTED:result.optBoolean("ok")?Ui.ACCENT:Ui.BAD));card.addView(Ui.gap(MainActivity.this,8));TextView address=Ui.label(MainActivity.this,source.optString("url"),11,Ui.MUTED);address.setMaxLines(1);address.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);card.addView(address);LinearLayout actions=Ui.row(MainActivity.this);actions.addView(Ui.soft(MainActivity.this,"编辑",()->editSource(at)));actions.addView(Ui.soft(MainActivity.this,"更多",()->sourceOptions(at)));card.addView(actions);return card;}});content.addView(rows,new LinearLayout.LayoutParams(-1,0,1));status.setText("停用的源不会参与搜索、推荐或直播列表");
+        pushBack();reset("sources");
+        JSONArray array=store.array("sources");JSONObject health=store.object("source-health");
+        // 这一页以前是 ListView + item 里放按钮，遥控器怎么按都命中不了那三个按钮：
+        // ListView 的 itemsCanFocus 默认 false，item 里的 Button 一律拿不到焦点，
+        // 上下键只能滚行、按 OK 也没有入口。换成普通 ScrollView 之后走系统的焦点搜索，
+        // 上下换卡片、左右进按钮、OK 执行，滚动位置和焦点由快照负责还原。
+        LinearLayout body=Ui.column(this);mainScroll=Ui.scroll(this,body);
+        content.addView(mainScroll,new LinearLayout.LayoutParams(-1,0,1));
+        body.addView(headingWithConfig("我的片源 · "+array.length()));
+        body.addView(Ui.gap(this,10));
+        LinearLayout tools=Ui.row(this);
+        tools.addView(Ui.primary(this,"全部测活",()->ProbeActivity.launch(this,"sources")));
+        tools.addView(Ui.soft(this,"添加源",()->editSource(-1)));
+        tools.addView(Ui.soft(this,"订阅",this::subscriptions));
+        tools.addView(Ui.soft(this,"官方清单",()->syncOfficialSources(true)));
+        tools.addView(Ui.soft(this,"导入导出",this::transfer));
+        HorizontalScrollView toolsScroll=new HorizontalScrollView(this);
+        toolsScroll.setHorizontalScrollBarEnabled(false);toolsScroll.setTag("h:sourceTools");toolsScroll.addView(tools);
+        body.addView(toolsScroll);
+        body.addView(Ui.gap(this,12));
+        if(array.length()==0)body.addView(Ui.label(this,"还没有片源。点上面的「添加源」手动加一个，或「订阅」填清单地址。",14,Ui.MUTED));
+        for(int at=0;at<array.length();at++){
+            View card=sourceCard(array,health,at);
+            if(card==null)continue;
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);
+            lp.bottomMargin=Ui.dp(this,8);
+            body.addView(card,lp);
+        }
+        status.setText("停用的源不会参与搜索、推荐或直播列表");
+    }
+
+    /**
+     * 一张源卡片。
+     *
+     * 整卡本身是焦点体（上下键落在卡片上，底色转青绿，一眼能看出选中的是哪一条），
+     * 卡里的「已启用 / 编辑 / 更多」各自可聚焦（右键进去，OK 执行），
+     * 卡片本身按 OK 等价于点「更多」—— 遥控器上少按几下。
+     */
+    private View sourceCard(final JSONArray array,final JSONObject health,final int at){
+        final JSONObject source=array.optJSONObject(at);
+        if(source==null)return null;   // 浏览器端刚把数组改短时 ListView/循环仍可能按旧位置要一行，这里必须挡住
+        JSONObject result=health.optJSONObject(source.optString("url"));
+        final String name=source.optString("name");
+        final boolean on=source.optBoolean("enabled",true);
+        LinearLayout card=Ui.panel(this);
+        Ui.focusable(card,this);
+        card.setBackground(Ui.focus());
+        card.setContentDescription("源 "+name);
+        card.setOnClickListener(v->sourceOptions(at));
+        LinearLayout line=Ui.row(this);
+        line.addView(Ui.label(this,name,17,Ui.TEXT),new LinearLayout.LayoutParams(0,-2,1));
+        Button enabled=Ui.soft(this,on?"已启用":"已停用",()->{
+            try{source.put("enabled",!source.optBoolean("enabled",true));store.put("sources",array);sources();}catch(Exception ignored){}
+        });
+        enabled.setContentDescription((on?"停用 ":"启用 ")+name);
+        line.addView(enabled);
+        card.addView(line);
+        String state=result==null?"未检测":result.optBoolean("ok")?"可连接 · "+result.optLong("millis")+" ms":"连接异常 · "+result.optString("error");
+        card.addView(Ui.label(this,(source.optString("type").equals("live")?"直播 M3U":"点播 CMS")+"  ·  "+state,13,result==null?Ui.MUTED:result.optBoolean("ok")?Ui.ACCENT:Ui.BAD));
+        card.addView(Ui.gap(this,8));
+        TextView address=Ui.label(this,source.optString("url"),11,Ui.MUTED);
+        address.setMaxLines(1);address.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        card.addView(address);
+        LinearLayout actions=Ui.row(this);
+        Button edit=Ui.soft(this,"编辑",()->editSource(at));
+        edit.setContentDescription("编辑 "+name);
+        Button more=Ui.soft(this,"更多",()->sourceOptions(at));
+        more.setContentDescription("更多操作 "+name);
+        actions.addView(edit);actions.addView(more);
+        card.addView(actions);
+        return card;
     }
     private void sourceOptions(int at){JSONObject source=store.array("sources").optJSONObject(at);if(source==null)return;UiDialog.list(this,source.optString("name"),new String[]{"测试可用性","编辑","删除"},-1,n->{if(n==0)testSource(source);else if(n==1)editSource(at);else UiDialog.confirm(this,"删除这个源？","删除后该源不再参与搜索与直播，可以随时重新添加。","取消","删除",()->{JSONArray a=store.array("sources"),next=new JSONArray();for(int k=0;k<a.length();k++)if(k!=at)next.put(a.optJSONObject(k));store.put("sources",next);
             // 官方源被用户删除后不再自动加回；用户自己添加的源不受影响
