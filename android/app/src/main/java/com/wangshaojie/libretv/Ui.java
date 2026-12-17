@@ -191,7 +191,7 @@ final class Ui {
      */
     static StateListDrawable focus(){StateListDrawable d=new StateListDrawable();for(int state:new int[]{android.R.attr.state_focused,android.R.attr.state_selected,android.R.attr.state_activated,android.R.attr.state_pressed})d.addState(new int[]{state},shape(ACCENT_LIGHT,0));d.addState(new int[]{},shape(CARD,0));return d;}
     static TextView text(Context c,String value,int size){TextView t=new TextView(c);t.setText(value);t.setTextSize(size);t.setTextColor(TEXT);t.setPadding(dp(c,8),dp(c,8),dp(c,8),dp(c,8));return t;}
-    static Button button(Context c,String name,Runnable action){Button b=new Button(c);b.setText(name);b.setTextColor(TEXT);b.setTextSize(15);b.setAllCaps(false);b.setBackground(focus());b.setMinHeight(dp(c,48));b.setPadding(dp(c,14),0,dp(c,14),0);b.setOnClickListener(v->action.run());
+    static Button button(Context c,String name,Runnable action){Button b=new Button(c);b.setText(name);b.setTextColor(TEXT);b.setTextSize(15);b.setAllCaps(false);b.setBackground(focus());b.setMinHeight(dp(c,48));b.setPadding(dp(c,14),0,dp(c,14),0);b.setOnClickListener(v->action.run());b.setContentDescription(name);
         focusable(b,c);plain(b);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,dp(c,48));lp.setMargins(dp(c,3),dp(c,3),dp(c,3),dp(c,3));b.setLayoutParams(lp);return b;}
     /**
      * 焦点能力按端区分。
@@ -205,7 +205,19 @@ final class Ui {
      * 不触发点击，用户体感就是「点了没反应」，每个控件都得点两次。
      * 遥控器路径不受影响（按下时按钮早已持有焦点），所以这个问题只在触摸设备上出现。
      */
-    static void focusable(View v,Context c){v.setFocusable(true);v.setFocusableInTouchMode(tv(c));}
+    static void focusable(View v,Context c){
+        v.setFocusable(true);v.setFocusableInTouchMode(tv(c));
+        // 兜底给可聚焦控件补一个 contentDescription。
+        //
+        // 页面的焦点快照就是靠 contentDescription 认控件的（focusedKey / findByDesc），
+        // 以前只有个别控件手写了它，其余全是 null —— 于是页面一重建（切页、异步数据回来、
+        // 从播放器返回触发 onResume），快照里记不住焦点，系统按几何位置自己挑，
+        // 结果动不动就落到侧栏那个「首页」上。可见文字是现成的 key，这里统一补上。
+        if(v.getContentDescription()==null&&v instanceof TextView){
+            CharSequence label=((TextView)v).getText();
+            if(label!=null&&label.length()>0)v.setContentDescription(label);
+        }
+    }
     /**
      * 去掉 Material 按钮自带的抬升动画。
      *

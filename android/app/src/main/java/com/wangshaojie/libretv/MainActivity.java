@@ -111,7 +111,7 @@ public final class MainActivity extends Activity {
     /** 从返回栈恢复页面时抑制再次压栈 */
     private boolean restoring;
     /** 初始焦点是否已经放到左侧导航（只做一次，避免从详情页返回时抢走恢复好的焦点） */
-    private boolean focusInitialized;
+    private boolean focusInitialized,homeFocusSettled;
 
     private static final class Snapshot {
         int scrollY,listPosition,listTop;
@@ -184,15 +184,14 @@ public final class MainActivity extends Activity {
     }
     /** 重建页面后把视觉状态还原回去 —— 用户返回时看到的还是刚才那一屏 */
     private void restoreSnapshot(){
-        Snapshot s=snapshots.get(page);if(s==null)return;
-        // 快照是「每个页面一个对象」，saveSnapshot 会就地改写它；而下面几个 post 都要到下一帧
-        // 才执行，那时再回头读 s.xxx 可能已经是新值甚至 null。2.0.25 就因此在源管理页崩过：
-        // 焦点 key 在排队期间被 focusedKey() 清成 null，findByDesc 收到 null 直接 NPE。
-        // 所以先一次性取成本地常量，排队期间不再回头看共享对象。
-        final String term=s.term;
-        final int scrollY=s.scrollY,listPosition=s.listPosition,listTop=s.listTop;
-        final Map<String,Integer> scrolls=new HashMap<>(s.hScroll);
-        final String focusKey=s.focusKey;
+        Snapshot s=snapshots.get(page);
+        // 没有快照也要往下走：最后那段「把焦点放回内容区」的兜底正是给首次进入的页面准备的。
+        // 以前这里 s==null 直接 return，焦点就交给系统按几何位置自己挑，
+        // 而它的遍历顺序永远先碰到侧栏 —— 于是不管当前在哪一页，焦点框都跳到「首页」。
+        final String term=s==null?null:s.term;
+        final int scrollY=s==null?0:s.scrollY,listPosition=s==null?-1:s.listPosition,listTop=s==null?0:s.listTop;
+        final Map<String,Integer> scrolls=s==null?new HashMap<String,Integer>():new HashMap<>(s.hScroll);
+        final String focusKey=s==null?null:s.focusKey;
         final View root=content;
         if(query!=null&&term!=null&&!term.isEmpty()&&query.getText().length()==0)query.setText(term);
         if(mainScroll!=null&&scrollY>0)mainScroll.post(()->mainScroll.scrollTo(0,scrollY));
@@ -202,10 +201,54 @@ public final class MainActivity extends Activity {
             View target=findByTag(root,e.getKey());
             if(target instanceof HorizontalScrollView)((HorizontalScrollView)target).post(()->((HorizontalScrollView)target).scrollTo(x,0));
         }
-        if(focusKey!=null&&focusKey.length()>0&&root!=null)root.post(()->{
-            View v=findByDesc(root,focusKey);
-            if(v!=null)v.requestFocus();
+        if(root==null)return;
+        root.post(()->{
+            View v=focusKey==null?null:findByDesc(root,focusKey);
+            if(v!=null){v.requestFocus();return;}
+            // 记不到、也找不到原来的焦点：只在内容区完全没有焦点时才兜底，
+            // 用户已经自己走进内容区的话不要再抢。
+            if(root.hasFocus())return;
+            focusContentOrNav();
         });
+    }
+    /**
+     * 焦点兜底：先给内容区第一个可聚焦控件，内容区实在没有可聚焦的东西就停在当前页对应的导航项上。
+     *
+     * 目的只有一个 —— 顶掉系统的默认焦点选择。让系统自己挑，它按「从根节点往下遍历」的顺序，
+     * 第一个可聚焦的往往是侧栏最上面的「首页」，用户明明站在「源管理」或「订阅」里，
+     * 焦点框却落到「首页」上，按 OK 还会直接跳回首页，这就是「动不动就跳首页」的由来。
+     */
+    private void focusContentOrNav(){
+        View first=firstFocusable(content);
+        if(first!=null){first.requestFocus();return;}
+        Button nav=navigation.get(navKey());
+        if(nav!=null&&nav.isShown())nav.requestFocus();
+    }
+    /** 当前页面挂在哪个一级导航下：二级页面（源管理、订阅、收藏、记录）都算「我的」 */
+    private String navKey(){
+        if(page==null||page.isEmpty()||page.startsWith("catalog"))return "home";
+        if(page.equals("home")||page.equals("vod")||page.equals("live")||page.equals("my"))return page;
+        return "my";
+    }
+    /** 内容区里第一个「能用遥控器选中」的控件；列表整体算一个，不再往 item 里钻 */
+    private View firstFocusable(View v){
+        if(v==null||v.getVisibility()!=View.VISIBLE)return null;
+        if(v instanceof AbsListView)return v.isFocusable()?v:null;
+        if(v instanceof ViewGroup){
+            ViewGroup g=(ViewGroup)v;
+            for(int n=0;n<g.getChildCount();n++){View found=firstFocusable(g.getChildAt(n));if(found!=null)return found;}
+            return null;
+        }
+        return v.isFocusable()?v:null;
+    }
+    /** 整窗都没有焦点时（从播放器、系统弹窗回来常见）就近恢复，别让它跳到「首页」 */
+    private void restoreFocusAfterFocusLoss(){
+        if(getWindow().getDecorView().findFocus()!=null)return;
+        Snapshot s=snapshots.get(page);
+        String key=s==null?null:s.focusKey;
+        View target=key==null?null:findByDesc(content,key);
+        if(target!=null){target.requestFocus();return;}
+        focusContentOrNav();
     }
     private String focusedKey(){
         View f=getWindow().getDecorView().findFocus();
@@ -1283,7 +1326,8 @@ public final class MainActivity extends Activity {
         Button enabled=Ui.soft(this,on?"已启用":"已停用",()->{
             try{source.put("enabled",!source.optBoolean("enabled",true));store.put("sources",array);sources();}catch(Exception ignored){}
         });
-        enabled.setContentDescription((on?"停用 ":"启用 ")+name);
+        // desc 不随启用状态变：切换一次会重建页面，靠它才能把焦点还原回同一个开关
+        enabled.setContentDescription("启用开关 "+name);
         line.addView(enabled);
         card.addView(line);
         String state=result==null?"未检测":result.optBoolean("ok")?"可连接 · "+result.optLong("millis")+" ms":"连接异常 · "+result.optString("error");
@@ -1369,22 +1413,35 @@ public final class MainActivity extends Activity {
      */
     @Override public void onWindowFocusChanged(boolean hasFocus){
         super.onWindowFocusChanged(hasFocus);
-        if(!hasFocus||!Ui.tv(this)||focusInitialized)return;
-        focusInitialized=true;
-        // 初始焦点要落在左侧导航，而不是搜索框。
-        //
-        // 系统按几何位置挑初始焦点：搜索框在顶栏（y 更小），导航项在侧栏（y 更大），
-        // 所以搜索框总是先被选中。遥控器用户开机看到的却是「焦点在搜索框」，
-        // 按 DOWN 没反应（单行输入框不换行），再按才莫名其妙跳到侧栏 —— 非常别扭。
-        //
-        // 这里延后几拍把焦点夺回导航栏；EditText 在布局过程中还会再次 requestFocus，
-        // 所以要分几次试，并且只在焦点确实还停在搜索框时才抢，
-        // 否则会把用户已经移走的焦点又拽回来。
-        for(int i=0;i<4;i++)getWindow().getDecorView().postDelayed(()->{
-            Button home=navigation.get("home");
-            if(home==null)return;
-            View current=getCurrentFocus();
-            if(current==null||current==query)home.requestFocus();
-        },220+i*260);
+        if(!hasFocus||!Ui.tv(this))return;
+        if(!focusInitialized){
+            focusInitialized=true;
+            // 初始焦点要落在左侧导航，而不是搜索框。
+            //
+            // 系统按几何位置挑初始焦点：搜索框在顶栏（y 更小），导航项在侧栏（y 更大），
+            // 所以搜索框总是先被选中。遥控器用户开机看到的却是「焦点在搜索框」，
+            // 按 DOWN 没反应（单行输入框不换行），再按才莫名其妙跳到侧栏 —— 非常别扭。
+            //
+            // 这里延后几拍把焦点夺回导航栏；EditText 在布局过程中还会再次 requestFocus，
+            // 所以要分几次试。
+            //
+            // 两个收口，都是为了不再「动不动跳首页」：
+            // 落位成功一次就收工（homeFocusSettled），后面几次补抢直接作废；
+            // 当前焦点为 null 时这一拍什么都不做（以前会无条件 requestFocus("home")，
+            // 而页面重建的瞬间焦点恰好就是 null，于是用户刚点进「源管理」就被拽回首页）。
+            final View decor=getWindow().getDecorView();
+            for(int i=0;i<4;i++)decor.postDelayed(()->{
+                if(homeFocusSettled)return;
+                Button home=navigation.get("home");
+                if(home==null)return;
+                View current=getCurrentFocus();
+                if(current==null)return;
+                if(current==query)home.requestFocus();
+                homeFocusSettled=true;
+            },220+i*260);
+            return;
+        }
+        // 之后每次窗口重新拿到焦点（从播放器、系统对话框回来），整窗没焦点就就近恢复
+        if(getWindow().getDecorView().findFocus()==null)getWindow().getDecorView().post(this::restoreFocusAfterFocusLoss);
     }
 }
