@@ -243,8 +243,14 @@ final class Ui {
     /** 面板：纯白色块，扁平化后无描边无投影 */
     static LinearLayout panel(Context c){LinearLayout l=column(c);l.setBackground(shape(SURFACE,0));padding(l,16);return l;}
     static ScrollView scroll(Context c,View child){ScrollView s=new ScrollView(c);s.setFillViewport(true);s.setClipToPadding(false);s.addView(child);return s;}
-    /** 主按钮：青绿实心 + 白字；聚焦时加深一档 */
-    static Button primary(Context c,String value,Runnable action){Button b=button(c,value,action);b.setTextColor(ON_ACCENT);b.setTypeface(null,Typeface.BOLD);StateListDrawable states=new StateListDrawable();states.addState(new int[]{android.R.attr.state_focused},shape(ACCENT_DEEP,0));states.addState(new int[]{},shape(ACCENT,0));b.setBackground(states);plain(b);return b;}
+    /**
+     * 主按钮：常态淡青底 + 深青字，聚焦时转青绿实心 + 白字。
+     *
+     * 以前是「常态青绿实心 + 白字」，未获得焦点时整块颜色比周围所有控件都重，
+     * 电视上一屏里几个主按钮同时出现，看上去像全是选中态，焦点反而没了重点。
+     * 加粗保留，用来和 soft 区分主次。
+     */
+    static Button primary(Context c,String value,Runnable action){Button b=button(c,value,action);b.setTypeface(null,Typeface.BOLD);StateListDrawable states=new StateListDrawable();states.addState(new int[]{android.R.attr.state_focused},shape(ACCENT,0));states.addState(new int[]{},shape(ACCENT_SOFT,0));b.setBackground(states);b.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_focused},{-android.R.attr.state_focused}},new int[]{ON_ACCENT,ACCENT_DEEP}));plain(b);return b;}
     /** 次级按钮：常态白块，聚焦实心淡青 */
     static Button outline(Context c,String value,Runnable action){Button b=button(c,value,action);b.setBackground(focus());return b;}
     /** 弱强调按钮：淡青底 + 青绿字，用于「更多」「加载更多」这类轻动作 */
@@ -358,20 +364,22 @@ final class Ui {
         input.addView(clear,clearLp);
         row.addView(input,new LinearLayout.LayoutParams(0,h,1));
 
-        // 搜索按钮：青绿实心 + 白色放大镜，紧贴输入区
+        // 搜索按钮：常态淡青底 + 深青放大镜，聚焦才变深青实心 + 白图标（见 searchButton）
         //
         // 用 ImageButton 而不是 Button + compoundDrawables：
         // Android 5.0 的 Button 即使文本为空、drawable 放在 drawableStart，
         // 也会在「文本块」前预留 compoundDrawablePadding，图标整体左移近 30px
         // （实测偏移 -28.5px，明显不在按钮正中）。ImageButton 由 ImageView 自行居中。
         ImageButton go=new ImageButton(c);
-        NavIcon glass=new NavIcon("search",dp(c,26),ON_ACCENT);
+        NavIcon glass=new NavIcon("search",dp(c,26),ACCENT_DEEP);
         go.setImageDrawable(glass);
         go.setScaleType(ImageView.ScaleType.FIT_CENTER);
         go.setPadding(0,0,0,0);
         go.setBackground(searchButton(r));go.setContentDescription("搜索");
         focusable(go,c);
         go.setOnClickListener(v->action.run());
+        // 底色变浅了，图标颜色必须跟着焦点走，否则深青图标压在深青底上会看不见
+        go.setOnFocusChangeListener((v,focused)->glass.setColor(focused?ON_ACCENT:ACCENT_DEEP));
         if(Build.VERSION.SDK_INT>=21)go.setStateListAnimator(null);
         // 负边距：按钮往左压 2dp，两块看上去是同一个控件的两半，而不是拼在一起的两个控件
         LinearLayout.LayoutParams goLp=new LinearLayout.LayoutParams(dp(c,tv(c)?64:58),h);
@@ -421,11 +429,11 @@ final class Ui {
         d.setColor(focused?ACCENT_LIGHT:Color.rgb(238,235,228));
         return d;
     }
-    /** 搜索按钮背景：青绿实心；聚焦时加深一档，遥控器下更显眼 */
+    /** 搜索按钮背景：常态淡青块 + 深青图标；聚焦时才转深青实心，遥控器下焦点才明显 */
     private static android.graphics.drawable.Drawable searchButton(int radius){
         StateListDrawable s=new StateListDrawable();
         s.addState(new int[]{android.R.attr.state_focused},shape(ACCENT_DEEP,0));
-        s.addState(new int[]{},shape(ACCENT,0));
+        s.addState(new int[]{},shape(ACCENT_SOFT,0));
         return s;
     }
     /** 统一顶栏：左箭头返回 + 标题（+ 右侧动作） */
