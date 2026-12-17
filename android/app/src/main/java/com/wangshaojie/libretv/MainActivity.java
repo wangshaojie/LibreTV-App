@@ -570,7 +570,7 @@ public final class MainActivity extends Activity {
             },500);
             return;
         }
-        int size=Ui.dp(this,tv?300:190);
+        int size=Ui.dp(this,tv?240:160);
         Bitmap code=QrCode.bitmap(configAddress+"/type",size);
         if(code!=null){
             ImageView image=new ImageView(this);
@@ -592,30 +592,38 @@ public final class MainActivity extends Activity {
         link.setFocusable(false);
         card.addView(link);
         card.addView(Ui.gap(this,3));
-        TextView hint=Ui.label(this,"手机扫码后打字，词会自动填进搜索框并开始搜索",12,Ui.MUTED);
+        TextView hint=Ui.label(this,"手机扫码打字，电视自动搜索",12,Ui.MUTED);
         hint.setGravity(Gravity.CENTER_HORIZONTAL);
         card.addView(hint);
         positionSearchTip();
     }
 
-    /** 按搜索框的实际位置摆放卡片：优先正下方，下面放不下就翻到上方，左右不出屏 */
+    /**
+     * 摆放卡片：贴在页面最右侧、搜索框正下方。
+     *
+     * 靠右而不是居中 —— 居中会正好压在「热门电影」那一排海报上，
+     * 右侧那条竖带（顶栏、状态栏都在右边）本来就空，不挡任何东西。
+     * 下边放不下就翻到搜索框上方，上下都不出屏。
+     */
     private void positionSearchTip(){
         final LinearLayout card=searchTip;
         View anchor=searchFieldView;
         if(card==null||anchor==null)return;
         ViewGroup host=(ViewGroup)findViewById(android.R.id.content);
         if(host==null||host.getWidth()==0)return;
-        int cardW=Ui.dp(this,Ui.tv(this)?380:320);
+        boolean tv=Ui.tv(this);
+        int cardW=Ui.dp(this,tv?300:260);
         card.measure(View.MeasureSpec.makeMeasureSpec(cardW,View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED));
         int cardH=card.getMeasuredHeight();
         int[] a=new int[2],h=new int[2];
         anchor.getLocationOnScreen(a);
         host.getLocationOnScreen(h);
-        int anchorLeft=a[0]-h[0],anchorTop=a[1]-h[1],anchorW=anchor.getWidth(),anchorH=anchor.getHeight();
+        int anchorTop=a[1]-h[1],anchorH=anchor.getHeight();
         int gap=Ui.dp(this,10),pad=Ui.dp(this,12);
-        int left=anchorLeft+(anchorW-cardW)/2;
-        left=Math.max(pad,Math.min(left,host.getWidth()-cardW-pad));
+        // 右边距跟内容列一致，卡片右缘正好压在搜索框右缘上
+        int right=Ui.dp(this,tv?28:16);
+        int left=Math.max(pad,host.getWidth()-cardW-right);
         int top=anchorTop+anchorH+gap;
         if(top+cardH>host.getHeight()-pad)top=Math.max(pad,anchorTop-cardH-gap);
         FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(cardW,cardH);
