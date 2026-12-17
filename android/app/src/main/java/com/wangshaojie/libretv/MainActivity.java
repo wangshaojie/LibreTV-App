@@ -235,6 +235,17 @@ public final class MainActivity extends Activity {
 
     // ================= 页面 =================
 
+    /**
+     * 「今日精选」卡的底色：常态白卡，聚焦淡青。
+     *
+     * 复用 Ui.focus() 的思路，但保留原来的白底（SURFACE），只在聚焦时整片提亮。
+     */
+    private static android.graphics.drawable.Drawable heroState(){
+        android.graphics.drawable.StateListDrawable s=new android.graphics.drawable.StateListDrawable();
+        s.addState(new int[]{android.R.attr.state_focused},Ui.shape(Ui.ACCENT_LIGHT,0,18));
+        s.addState(new int[]{},Ui.shape(Ui.SURFACE,Ui.LINE,18));
+        return s;
+    }
     private void home(){
         reset("home");searchBox("搜索电影、剧集",()->{String term=query.getText().toString().trim();if(!term.isEmpty())namedSearch(term);});
         LinearLayout body=Ui.column(this);mainScroll=Ui.scroll(this,body);content.addView(mainScroll,new LinearLayout.LayoutParams(-1,0,1));
@@ -242,11 +253,30 @@ public final class MainActivity extends Activity {
         FrameLayout hero=new FrameLayout(this);hero.setBackground(Ui.shape(Ui.SURFACE,Ui.LINE,18));
         LinearLayout words=Ui.row(this);Ui.padding(words,16);
         LinearLayout copy=Ui.column(this);
-        copy.addView(Ui.label(this,"今日精选",11,Ui.ACCENT));copy.addView(Ui.gap(this,4));
+        TextView kicker=Ui.label(this,"今日精选",11,Ui.ACCENT);copy.addView(kicker);copy.addView(Ui.gap(this,4));
         TextView featured=Ui.heading(this,"发现下一部好故事");featured.setMaxLines(1);featured.setEllipsize(android.text.TextUtils.TruncateAt.END);copy.addView(featured);
-        copy.addView(Ui.gap(this,4));copy.addView(Ui.label(this,"从你的片源里挑一部今晚的",13,Ui.MUTED));
+        TextView hint=Ui.label(this,"从你的片源里挑一部今晚的",13,Ui.MUTED);copy.addView(Ui.gap(this,4));copy.addView(hint);
         words.addView(copy,new LinearLayout.LayoutParams(0,-2,1));
         Button action=Ui.primary(this,"电影片单",()->browse("movie","热门"));words.addView(action);
+        // 整张「今日精选」卡是一个焦点体。
+        // 原来只有右下角那个按钮能吃焦点，而它的常态是青绿实心、聚焦是深青实心 ——
+        // 两档颜色挨得太近，遥控器停在上面几乎看不出被选中。
+        // 现在让卡片自己参与焦点：聚焦时整片白卡变青绿，按确认沿用按钮的动作；
+        // 按钮交出焦点（仍可点、仍可被 performClick），避免一个区域出现两个焦点目标。
+        action.setFocusable(false);action.setFocusableInTouchMode(false);
+        Ui.focusable(hero,this);hero.setContentDescription("今日精选");
+        hero.setBackground(heroState());
+        // 手机端不动：那里本来就用手指点按钮，整卡可点只会带来误触
+        if(Ui.tv(this)){
+            hero.setClickable(true);
+            hero.setOnClickListener(v->action.performClick());
+        }
+        // 聚焦底是实心青绿，原来的青/灰文字压上去基本看不见，跟着换成白色系
+        hero.setOnFocusChangeListener((v,focused)->{
+            kicker.setTextColor(focused?0xE8FFFFFF:Ui.ACCENT);
+            featured.setTextColor(focused?Ui.ON_ACCENT:Ui.TEXT);
+            hint.setTextColor(focused?0xD8FFFFFF:Ui.MUTED);
+        });
         hero.addView(words,new FrameLayout.LayoutParams(-1,-1));
         ImageView cover=new ImageView(this);cover.setScaleType(ImageView.ScaleType.CENTER_CROP);Ui.clipRound(cover,0);
         FrameLayout.LayoutParams coverLp=new FrameLayout.LayoutParams(Ui.dp(this,150),-1,Gravity.END|Gravity.CENTER_VERTICAL);coverLp.setMargins(0,Ui.dp(this,12),Ui.dp(this,12),Ui.dp(this,12));hero.addView(cover,coverLp);
@@ -937,22 +967,45 @@ public final class MainActivity extends Activity {
                 int pad=Ui.dp(this,4);
                 image.setPadding(pad,pad,pad,pad);
                 image.setOnClickListener(v->showQrDialog(address));
+                image.setFocusable(false);
                 line.addView(image,new LinearLayout.LayoutParams(size,size));
             }
             LinearLayout words=Ui.column(this);
-            words.addView(Ui.label(this,big?"手机扫码改配置":"扫码改配置",11,Ui.ACCENT));
+            TextView kicker=Ui.label(this,big?"手机扫码改配置":"扫码改配置",11,Ui.ACCENT);
+            words.addView(kicker);
             words.addView(Ui.gap(this,2));
             TextView link=Ui.label(this,address,big?15:13,Ui.TEXT);
             link.setTextIsSelectable(true);
+            // setTextIsSelectable 会顺手把 TextView 设成可聚焦：遥控器一进来焦点就落在这行地址上，
+            // 而它没有任何焦点态 —— 又变成「看不出选中」。选择能力保留，焦点交还给整条卡。
+            link.setFocusable(false);
+            link.setFocusableInTouchMode(false);
             link.setSingleLine(true);
             link.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
             words.addView(link);
             words.addView(Ui.gap(this,2));
-            words.addView(Ui.label(this,"同一 Wi-Fi，扫不动就手输",11,Ui.MUTED));
+            TextView hint=Ui.label(this,"同一 Wi-Fi，扫不动就手输",11,Ui.MUTED);
+            words.addView(hint);
             LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);
             lp.setMargins(Ui.dp(this,10),0,0,0);
             line.addView(words,lp);
             card.addView(line);
+            // 整条配置卡参与焦点。
+            // 原来只有二维码那张图挂了点击，但 ImageView 本身不可聚焦、也没有焦点态 ——
+            // 遥控器根本看不到「停在这条上」，更别说按确认。
+            // 现在整条卡可聚焦：聚焦时白底变青绿（卡片面积大，隔着客厅也看得清），
+            // 按确认打开放大后的二维码，方便站远了扫。
+            Ui.focusable(card,this);
+            card.setClickable(true);
+            card.setContentDescription("扫码打开配置页，地址 "+address);
+            card.setBackground(Ui.focus());
+            card.setOnClickListener(v->showQrDialog(address));
+            // 青绿底上原来的青/灰字会糊成一片，聚焦时整组文字换白色系
+            card.setOnFocusChangeListener((v,focused)->{
+                kicker.setTextColor(focused?0xE8FFFFFF:Ui.ACCENT);
+                link.setTextColor(focused?Ui.ON_ACCENT:Ui.TEXT);
+                hint.setTextColor(focused?0xD8FFFFFF:Ui.MUTED);
+            });
         }catch(Throwable e){
             card.removeAllViews();
             card.addView(Ui.label(this,"配置入口暂不可用："+error(e),12,Ui.MUTED));
