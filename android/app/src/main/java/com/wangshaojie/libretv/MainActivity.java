@@ -531,8 +531,10 @@ public final class MainActivity extends Activity {
         ImageView image=new ImageView(this);
         image.setImageBitmap(code);
         image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        image.setBackgroundColor(0xFFFFFFFF);
-        image.setContentDescription("扫码改配置");
+        image.setBackground(Ui.qrFocus(this));
+        Ui.focusable(image,this);
+        image.setClickable(true);
+        image.setContentDescription("扫码改配置：打开放大二维码");
         image.setOnClickListener(v->showQrDialog(address));
         box.addView(image,new LinearLayout.LayoutParams(side,side));
         box.post(this::fitMineQr);
@@ -1485,7 +1487,7 @@ public final class MainActivity extends Activity {
     private void showQrDialog(String address){
         try{
             LinearLayout body=Ui.column(this);
-            int size=Ui.dp(this,260);
+            int size=Ui.dp(this,Ui.tv(this)?380:260);
             Bitmap code=QrCode.bitmap(address,size);
             if(code!=null){
                 ImageView image=new ImageView(this);
@@ -1763,7 +1765,20 @@ public final class MainActivity extends Activity {
         UiDialog.form(this,at<0?"添加源":"编辑源",fields,"取消","保存",()->{String address=Catalog.httpUrl(url.getText().toString(),null);if(address==null){url.setError("请输入有效的 HTTP/HTTPS 地址");return false;}try{JSONObject item=new JSONObject().put("name",name.getText().toString().trim().isEmpty()?"自定义源":name.getText().toString().trim()).put("url",address).put("type",typeIndex[0]==0?"live":"vod");if(at>=0)array.put(at,item);else array.put(item);store.put("sources",array);sources();return true;}catch(Exception e){Ui.message(this,error(e));return false;}});
     }
     private void testSource(JSONObject source){Ui.toast(this,"正在检测…");int token=generation;tasks.add(workers.submit(()->{Probe.Session session=new Probe.Session();Catalog.Item item=new Catalog.Item();item.title=source.optString("name");item.source=source.optString("url");item.live=source.optString("type").equals("live");item.url=item.live?item.source:cmsUrl(item.source,"videolist",null,null);Probe.Result result=session.check(item,true);session.cancel();runOnUiThread(()->{JSONObject health=store.object("source-health");try{health.put(item.source,result.json());store.putObject("source-health",health);}catch(Exception ignored){}if(!current(token))return;if(page.equals("sources"))sources();Ui.message(this,result.ok?"可连接 · "+result.count+" 项 · "+result.millis+" ms":"检测失败："+result.error);});}));}
-    private void transfer(){UiDialog.list(this,"源配置迁移",new String[]{"导入 JSON 文件","导出配置、收藏和记录","导出为 TVBox 订阅"},-1,n->{Intent intent=n==0?new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE):new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,n==1?"LibreTV-App-settings.json":"LibreTV-TVBox.json");startActivityForResult(intent,n==0?21:n==1?22:23);});}
+    private void transfer(){UiDialog.list(this,"源配置迁移",new String[]{"导入 JSON 文件","导出配置、收藏和记录","导出为 TVBox 订阅"},-1,n->{
+        Intent intent=n==0?new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE):new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,n==1?"LibreTV-App-settings.json":"LibreTV-TVBox.json");
+        try{
+            startActivityForResult(intent,n==0?21:n==1?22:23);
+        }catch(ActivityNotFoundException e){
+            // Android TV 经常不带任何文件管理器：OPEN_DOCUMENT / CREATE_DOCUMENT 没有应用能接住，
+            // 直接抛 ActivityNotFoundException。这里拦下弹提示，引导走手机网页端导入导出。
+            LinearLayout body=Ui.column(this);
+            body.addView(Ui.label(this,"这台设备上没有可用的文件管理器，系统不支持文件选择。",14,Ui.TEXT));
+            body.addView(Ui.gap(this,10));
+            body.addView(Ui.label(this,"导入导出请用手机扫「我的」页右上角的二维码，在网页上操作：片源、订阅、栏目和偏好都能从网页备份或恢复。",13,Ui.MUTED));
+            UiDialog.custom(this,"无法打开文件选择",body,null,null);
+        }
+    });}
     @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(result!=RESULT_OK||data==null||data.getData()==null)return;try{
         if(request==22){JSONObject json=new JSONObject().put("version",1).put("sources",store.array("sources")).put("favorites",store.array("favorites")).put("history",store.array("history")).put("positions",store.exportPositions()).put("preferences",store.object("preferences"));try(OutputStream out=getContentResolver().openOutputStream(data.getData())){out.write(json.toString(2).getBytes("UTF-8"));}Ui.toast(this,"已导出配置");}
         else if(request==23){

@@ -430,6 +430,22 @@ final class Ui {
      * 既看得清内容，也能一眼看出「这个框现在有焦点」。
      * 描边粗细按形态区分，电视上离得远、加粗一档更明显。
      */
+    /**
+     * 二维码背景：常态白底；遥控器聚焦时描一圈深青粗边。
+     *
+     * 源卡片那套 focus() 只换底色，二维码本身是白块，换底看不出来 —— 所以单独给它描边。
+     */
+    static android.graphics.drawable.Drawable qrFocus(Context c){
+        StateListDrawable s=new StateListDrawable();
+        GradientDrawable focused=new GradientDrawable();
+        focused.setColor(SURFACE);
+        focused.setStroke(dp(c,tv(c)?3:2),ACCENT_DEEP);
+        s.addState(new int[]{android.R.attr.state_focused},focused);
+        GradientDrawable normal=new GradientDrawable();
+        normal.setColor(SURFACE);
+        s.addState(new int[]{},normal);
+        return s;
+    }
     private static android.graphics.drawable.Drawable searchInput(Context c,int radius,boolean focused){
         GradientDrawable d=new GradientDrawable();
         d.setColor(SURFACE);
