@@ -24,8 +24,13 @@ public final class Subscriptions {
     static final String SYNCED="subs-synced-at";
     /** 用户手动删掉的订阅源，按「类型:地址」记录，之后不再自动加回 */
     static final String DISMISSED="subs-dismissed";
-    /** 启动时自动同步的间隔（6 小时），与官方清单保持一致 */
+    /** 默认的自动同步间隔（6 小时）；实际间隔由用户设置决定，见 refreshHours() */
     public static final long RESYNC_INTERVAL=6*60*60*1000L;
+    /** 用户设置里保存自动刷新周期（小时）的键，存在 preferences 对象里，随配置导出一起备份 */
+    public static final String PREF_REFRESH="subRefreshHours";
+    /** 可选档位（小时）；不在档位里的值一律回落为默认 6 小时。0 表示仅手动更新 */
+    public static final int[] REFRESH_HOURS={1,3,6,12,24};
+    public static final int DEFAULT_REFRESH_HOURS=6;
 
     private Subscriptions(){}
 
@@ -91,8 +96,29 @@ public final class Subscriptions {
         }
         return new JSONObject();
     }
-    public static boolean due(Store store,long now){return due(store.object(SYNCED).optLong("at",0),now);}
-    public static boolean due(long last,long now){return last<=0||now-last>=RESYNC_INTERVAL;}
+    /** 自动刷新周期（小时）：0 表示仅手动更新；未设置过或值非法时为默认 6 小时 */
+    public static int refreshHours(Store store){
+        int hours=DEFAULT_REFRESH_HOURS;
+        try{hours=store.object("preferences").optInt(PREF_REFRESH,DEFAULT_REFRESH_HOURS);}catch(Exception ignored){}
+        if(hours==0)return 0;
+        for(int option:REFRESH_HOURS)if(option==hours)return option;
+        return DEFAULT_REFRESH_HOURS;
+    }
+    public static void setRefreshHours(Store store,int hours){
+        try{JSONObject prefs=store.object("preferences");prefs.put(PREF_REFRESH,hours);store.putObject("preferences",prefs);}catch(Exception ignored){}
+    }
+    /** 周期文案：用于订阅页按钮与说明文字 */
+    public static String refreshLabel(int hours){return hours<=0?"仅手动更新":"每 "+hours+" 小时";}
+    public static String refreshNote(int hours){return hours<=0?"不自动更新，点「立即全部更新」时才拉取":"启动时和每 "+hours+" 小时自动拉取合并";}
+    /** 按用户设置的周期判断该不该自动同步；仅手动模式（0）永远返回 false */
+    public static boolean due(Store store,long now){
+        int hours=refreshHours(store);
+        if(hours<=0)return false;
+        return due(store.object(SYNCED).optLong("at",0),now,hours*60*60*1000L);
+    }
+    /** 默认 6 小时间隔的判定（保留给旧调用与测试） */
+    public static boolean due(long last,long now){return due(last,now,RESYNC_INTERVAL);}
+    static boolean due(long last,long now,long interval){return last<=0||now-last>=interval;}
     public static void markSynced(Store store,long now){
         try{store.putObject(SYNCED,new JSONObject().put("at",now));}catch(Exception ignored){}
     }

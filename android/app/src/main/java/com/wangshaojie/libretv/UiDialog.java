@@ -8,6 +8,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -202,7 +203,13 @@ final class UiDialog {
 
     /** 弹出并按屏幕宽度定尺寸：电视上占屏宽约 40%，手机约 88%。 */
     private static Dialog present(Activity a, View body) {
-        Dialog dialog = new Dialog(a, 0);
+        // 弹框有自己独立的窗口，触摸事件不会经过 Activity.dispatchTouchEvent，所以这里单独补一次触控检测
+        Dialog dialog = new Dialog(a, 0) {
+            @Override public boolean dispatchTouchEvent(MotionEvent ev) {
+                LibreTvApplication.noteTouch(a, ev);
+                return super.dispatchTouchEvent(ev);
+            }
+        };
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setContentView(body);
         Window window = dialog.getWindow();

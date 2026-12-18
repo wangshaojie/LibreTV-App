@@ -129,6 +129,10 @@ public final class MainActivity extends Activity {
     private long pendingFocusAt;
     /** 列表的焦点位置同理：数据要多源回来才填满，等列表有了这么多项再落焦点 */
     private int pendingListFocus=-1;
+    /** 首页推荐栏目管理弹框：增删改/调顺序后关掉旧的、按最新列表重开 */
+    private Dialog categoryDialog;
+    /** 「我的」页里「首页推荐栏目」那一行的副标题，改完栏目就地刷新文字 */
+    private TextView categorySubtitle;
 
     private static final class Snapshot {
         int scrollY,listPosition,listTop;
@@ -423,26 +427,148 @@ public final class MainActivity extends Activity {
         FrameLayout.LayoutParams coverLp=new FrameLayout.LayoutParams(Ui.dp(this,150),-1,Gravity.END|Gravity.CENTER_VERTICAL);coverLp.setMargins(0,Ui.dp(this,12),Ui.dp(this,12),Ui.dp(this,12));hero.addView(cover,coverLp);
         body.addView(hero,new LinearLayout.LayoutParams(-1,Ui.dp(this,Ui.tv(this)?108:96)));body.addView(Ui.gap(this,8));
         List<Catalog.Item> history=store.items("history");if(!history.isEmpty()){LinearLayout recent=section(body,"最近观看",()->saved("history"));posterRow(recent,"recent",history.subList(0,Math.min(8,history.size())));}
-        int token=generation;homeSection(body,"热门电影","movie",token,cover,featured,action);homeSection(body,"热播剧集","tv",token,null,null,null);body.addView(Ui.gap(this,20));status.setText("热门推荐 · 点击海报查找片源");
+        int token=generation;
+        // 首页栏目来自 DoubanCategories：默认两栏「热门电影 / 热播剧集」，可在「我的 → 首页推荐栏目」增删改。
+        // 「今日精选」大卡挂在第一个电影栏目上；没有电影栏目时保持默认文案与「电影片单」入口。
+        List<DoubanCategories.Cat> cats=DoubanCategories.list(store);
+        DoubanCategories.Cat heroCat=null;
+        for(DoubanCategories.Cat cat:cats)if("movie".equals(cat.type)){heroCat=cat;break;}
+        if(heroCat!=null&&!heroCat.tag.equals("热门")){final String heroTag=heroCat.tag;action.setOnClickListener(v->browse("movie",heroTag));}
+        for(DoubanCategories.Cat cat:cats)homeSection(body,cat,token,cat==heroCat?cover:null,cat==heroCat?featured:null,cat==heroCat?action:null);
+        body.addView(Ui.gap(this,20));status.setText("热门推荐 · 点击海报查找片源");
     }
-    private LinearLayout section(LinearLayout parent,String name,Runnable more){parent.addView(Ui.gap(this,14));LinearLayout head=Ui.row(this);head.addView(Ui.heading(this,name),new LinearLayout.LayoutParams(0,-2,1));head.addView(Ui.link(this,"更多",more));parent.addView(head);LinearLayout box=Ui.column(this);sectionTitles.put(box,(TextView)head.getChildAt(0));parent.addView(box);return box;}
+    private LinearLayout section(LinearLayout parent,String name,Runnable more){parent.addView(Ui.gap(this,14));LinearLayout head=Ui.row(this);head.addView(Ui.heading(this,name),new LinearLayout.LayoutParams(0,-2,1));Button link=Ui.link(this,"更多",more);link.setContentDescription(name+" 更多");head.addView(link);LinearLayout box=Ui.column(this);sectionTitles.put(box,(TextView)head.getChildAt(0));parent.addView(box);return box;}
     private void posterRow(LinearLayout box,String key,List<Catalog.Item> cards){box.removeAllViews();HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.setHorizontalScrollBarEnabled(false);scroll.setClipToPadding(false);scroll.setTag("h:"+key);LinearLayout row=Ui.row(this);row.setPadding(Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3),Ui.dp(this,8));int width=Ui.tv(this)?128:104;for(Catalog.Item item:cards){View card=Ui.poster(this,item,width,()->open(item));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Ui.dp(this,width),-2);lp.setMargins(0,0,Ui.dp(this,10),0);row.addView(card,lp);}scroll.addView(row);box.addView(scroll);
         // 卡片刚画出来：如果上次离开这页时焦点就在某一张上，这时候才能把它找回来
         applyPendingFocus();}
-    private void homeSection(LinearLayout body,String name,String type,int token,ImageView hero,TextView title,Button action){LinearLayout box=section(body,name,()->browse(type,"热门"));List<Catalog.Item> cached=store.cached(Discover.key(type,"热门"));if(!cached.isEmpty())posterRow(box,name,cached.subList(0,Math.min(12,cached.size())));else{LinearLayout skeleton=Ui.row(this);for(int n=0;n<3;n++){View placeholder=new View(this);placeholder.setBackground(Ui.shape(Ui.CHIP,0));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,160),1);lp.setMargins(Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3),0);skeleton.addView(placeholder,lp);}box.addView(skeleton);}
-        tasks.add(workers.submit(()->{try{List<Catalog.Item> cards=Discover.load(store,type,"热门",0);runOnUiThread(()->{if(!current(token))return;posterRow(box,name,cards.subList(0,Math.min(12,cards.size())));TextView titleView=sectionTitles.get(box);if(titleView!=null)titleView.setText(!cards.isEmpty()&&!cards.get(0).source.isEmpty()?(type.equals("tv")?"剧集 · 最近更新":"电影 · 最近更新"):name);if(hero!=null&&!cards.isEmpty()){Catalog.Item first=cards.get(0);Images.load(this,first.poster,hero);title.setText(first.title);action.setText("找片源");action.setOnClickListener(v->open(first));}});}catch(Exception e){runOnUiThread(()->{if(!current(token)||!cached.isEmpty())return;box.removeAllViews();box.addView(Ui.label(this,"片单暂未加载成功，仍可直接搜索影片",14,Ui.MUTED));box.addView(Ui.soft(this,"重新加载",this::home));});}}));
+    private void homeSection(LinearLayout body,DoubanCategories.Cat cat,int token,ImageView hero,TextView title,Button action){final String name=cat.name,type=cat.type,tag=cat.tag,key="cat:"+cat.id;LinearLayout box=section(body,name,()->browse(type,tag));List<Catalog.Item> cached=store.cached(Discover.key(type,tag));if(!cached.isEmpty())posterRow(box,key,cached.subList(0,Math.min(12,cached.size())));else{LinearLayout skeleton=Ui.row(this);for(int n=0;n<3;n++){View placeholder=new View(this);placeholder.setBackground(Ui.shape(Ui.CHIP,0));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,160),1);lp.setMargins(Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3),0);skeleton.addView(placeholder,lp);}box.addView(skeleton);}
+        tasks.add(workers.submit(()->{try{List<Catalog.Item> cards=Discover.load(store,type,tag,0);runOnUiThread(()->{if(!current(token))return;posterRow(box,key,cards.subList(0,Math.min(12,cards.size())));TextView titleView=sectionTitles.get(box);if(titleView!=null)titleView.setText(!cards.isEmpty()&&!cards.get(0).source.isEmpty()?(type.equals("tv")?"剧集 · 最近更新":"电影 · 最近更新"):name);if(hero!=null&&!cards.isEmpty()){Catalog.Item first=cards.get(0);Images.load(this,first.poster,hero);title.setText(first.title);action.setText("找片源");action.setOnClickListener(v->open(first));}});}catch(Exception e){runOnUiThread(()->{if(!current(token)||!cached.isEmpty())return;box.removeAllViews();box.addView(Ui.label(this,"片单暂未加载成功，仍可直接搜索影片",14,Ui.MUTED));box.addView(Ui.soft(this,"重新加载",this::home));});}}));
     }
-    private void browse(String type,String tag){pushBack();reset("catalog:"+type);catalogType=type;catalogTag=tag;catalogOffset=0;content.addView(Ui.heading(this,type.equals("movie")?"发现电影":"发现剧集"));LinearLayout tabs=Ui.row(this);String[] tags=type.equals("movie")?new String[]{"热门","最新","经典","豆瓣高分","华语","欧美","动画"}:new String[]{"热门","国产剧","美剧","韩剧","日剧","综艺","纪录片"};for(String value:tags){Button b=Ui.chipOutline(this,value,tag.equals(value),()->browse(type,value));tabs.addView(b);}HorizontalScrollView categories=new HorizontalScrollView(this);categories.setHorizontalScrollBarEnabled(false);categories.setTag("h:catalog");categories.addView(tabs);content.addView(categories);createGrid();catalogDone=false;catalogLoading=false;loadCatalog(false);}
+    private void browse(String type,String tag){
+        pushBack();reset("catalog:"+type);catalogType=type;catalogTag=tag;catalogOffset=0;content.addView(Ui.heading(this,type.equals("movie")?"发现电影":"发现剧集"));LinearLayout tabs=Ui.row(this);
+        // 固定档位打头；自定义栏目带来的标签（如「冷门佳片」「日本动画」）追加在末尾，保证当前选中项有高亮
+        String[] preset=type.equals("movie")?new String[]{"热门","最新","经典","豆瓣高分","华语","欧美","动画"}:new String[]{"热门","国产剧","美剧","韩剧","日剧","综艺","纪录片"};
+        List<String> tags=new ArrayList<>(Arrays.asList(preset));if(!tag.isEmpty()&&!tags.contains(tag))tags.add(tag);
+        for(String value:tags){Button b=Ui.chipOutline(this,value,tag.equals(value),()->browse(type,value));tabs.addView(b);}
+        HorizontalScrollView categories=new HorizontalScrollView(this);categories.setHorizontalScrollBarEnabled(false);categories.setTag("h:catalog");categories.addView(tabs);content.addView(categories);createGrid();catalogDone=false;catalogLoading=false;loadCatalog(false);}
     private void loadCatalog(boolean more){
         // 自动续页：同一时间只跑一个请求；已经到底就不再空转（避免每次移动选中项都白打一次）
         if(more&&(catalogLoading||catalogDone))return;
         if(more)catalogLoading=true;
         final int token=generation;final int offset=more?catalogOffset+24:0;status.setText(more?"正在加载更多…":"正在加载"+catalogTag+"片单…");tasks.add(workers.submit(()->{try{List<Catalog.Item> cards=Discover.load(store,catalogType,catalogTag,offset);runOnUiThread(()->{if(!current(token)){catalogLoading=false;return;}if(!more)shown.clear();Set<String> known=new HashSet<>();for(Catalog.Item i:shown)known.add(Catalog.titleKey(i.title));int added=0;for(Catalog.Item i:cards)if(known.add(Catalog.titleKey(i.title))){shown.add(i);added++;}catalogOffset=offset;catalogLoading=false;if(added==0)catalogDone=true;refresh();focusGrid();status.setText(added==0?"已经到底了":"共 "+shown.size()+" 部 · 点击海报查找片源 · 到底自动加载");});}catch(Exception e){runOnUiThread(()->{catalogLoading=false;if(current(token))status.setText("片单暂不可用，可重试或使用点播搜索");});}}));}
-    private void mine(){reset("my");LinearLayout body=Ui.column(this);mainScroll=Ui.scroll(this,body);content.addView(mainScroll,new LinearLayout.LayoutParams(-1,0,1));body.addView(Ui.heading(this,"我的放映厅"));body.addView(Ui.gap(this,8));body.addView(Ui.label(this,"收藏喜欢的内容，接着上次的进度看",14,Ui.MUTED));body.addView(Ui.gap(this,20));LinearLayout stats=Ui.row(this);String[] values={store.array("favorites").length()+"\n收藏",store.array("history").length()+"\n记录",store.array("sources").length()+"\n片源"};for(String value:values){TextView cell=Ui.text(this,value,19);cell.setGravity(Gravity.CENTER);cell.setBackground(Ui.shape(Ui.SURFACE,Ui.LINE));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,88),1);lp.setMargins(Ui.dp(this,4),0,Ui.dp(this,4),0);stats.addView(cell,lp);}body.addView(stats);body.addView(Ui.gap(this,20));menu(body,"我的收藏","影片与频道，随时回来继续看",()->saved("favorites"));menu(body,"观看记录","点播自动保存播放进度",()->saved("history"));menu(body,"源管理","添加片源、启用开关、查看健康状态",this::sources);menu(body,"批量测活","检查全部源或所有直播频道",()->UiDialog.list(this,"批量测活",new String[]{"所有源地址","所有直播频道"},-1,n->ProbeActivity.launch(this,n==0?"sources":"allChannels")));menu(body,"首页片单来源","豆瓣热门或已启用片源的最近更新",this::recommendSettings);menu(body,"配置导入 / 导出","备份源、收藏与观看记录",this::transfer);menu(body,"隐私与许可","本地数据与开源信息",this::privacy);menu(body,"关于 静观 TV",getString(R.string.app_name)+" "+BuildConfig.VERSION_NAME,this::about);status.setText("数据保存在本机 · 无需账号");}
-    private void menu(LinearLayout parent,String title,String subtitle,Runnable action){LinearLayout card=Ui.panel(this);card.setBackground(Ui.focus());Ui.focusable(card,this);card.setClickable(true);card.setOnClickListener(v->action.run());card.addView(Ui.label(this,title,17,Ui.TEXT));card.addView(Ui.gap(this,5));TextView sub=Ui.label(this,subtitle,13,Ui.MUTED);card.addView(sub);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,0,0,Ui.dp(this,10));parent.addView(card,lp);
+    private void mine(){reset("my");LinearLayout body=Ui.column(this);mainScroll=Ui.scroll(this,body);content.addView(mainScroll,new LinearLayout.LayoutParams(-1,0,1));body.addView(Ui.heading(this,"我的放映厅"));body.addView(Ui.gap(this,8));body.addView(Ui.label(this,"收藏喜欢的内容，接着上次的进度看",14,Ui.MUTED));body.addView(Ui.gap(this,20));LinearLayout stats=Ui.row(this);String[] values={store.array("favorites").length()+"\n收藏",store.array("history").length()+"\n记录",store.array("sources").length()+"\n片源"};for(String value:values){TextView cell=Ui.text(this,value,19);cell.setGravity(Gravity.CENTER);cell.setBackground(Ui.shape(Ui.SURFACE,Ui.LINE));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,88),1);lp.setMargins(Ui.dp(this,4),0,Ui.dp(this,4),0);stats.addView(cell,lp);}body.addView(stats);body.addView(Ui.gap(this,20));menu(body,"我的收藏","影片与频道，随时回来继续看",()->saved("favorites"));menu(body,"观看记录","点播自动保存播放进度",()->saved("history"));menu(body,"源管理","添加片源、启用开关、查看健康状态",this::sources);menu(body,"批量测活","检查全部源或所有直播频道",()->UiDialog.list(this,"批量测活",new String[]{"所有源地址","所有直播频道"},-1,n->ProbeActivity.launch(this,n==0?"sources":"allChannels")));menu(body,"首页片单来源","豆瓣热门或已启用片源的最近更新",this::recommendSettings);categorySubtitle=menu(body,"首页推荐栏目",categorySummary(),this::categorySettings);menu(body,"配置导入 / 导出","备份源、收藏与观看记录",this::transfer);menu(body,"隐私与许可","本地数据与开源信息",this::privacy);menu(body,"关于 静观 TV",getString(R.string.app_name)+" "+BuildConfig.VERSION_NAME,this::about);status.setText("数据保存在本机 · 无需账号");}
+    private TextView menu(LinearLayout parent,String title,String subtitle,Runnable action){LinearLayout card=Ui.panel(this);card.setBackground(Ui.focus());Ui.focusable(card,this);card.setClickable(true);card.setOnClickListener(v->action.run());card.addView(Ui.label(this,title,17,Ui.TEXT));card.addView(Ui.gap(this,5));TextView sub=Ui.label(this,subtitle,13,Ui.MUTED);card.addView(sub);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,0,0,Ui.dp(this,10));parent.addView(card,lp);
         // 聚焦时整张卡片换成实心淡青底，副标题的灰字在淡青底上偏糊 —— 聚焦时换成深色字
-        card.setOnFocusChangeListener((v,focused)->sub.setTextColor(focused?Ui.TEXT:Ui.MUTED));}
+        card.setOnFocusChangeListener((v,focused)->sub.setTextColor(focused?Ui.TEXT:Ui.MUTED));return sub;}
     private void recommendSettings(){UiDialog.list(this,"首页片单来源",new String[]{"豆瓣热门（失败时使用片源）","仅使用已启用的片源"},store.object("preferences").optString("discover","douban").equals("cms")?1:0,n->{try{JSONObject preferences=store.object("preferences");preferences.put("discover",n==0?"douban":"cms");store.putObject("preferences",preferences);for(String type:new String[]{"movie","tv"})for(String tag:new String[]{"热门","最新","经典","豆瓣高分","华语","欧美","动画","国产剧","美剧","韩剧","日剧","综艺","纪录片"})store.remove(Discover.key(type,tag));home();}catch(Exception e){Ui.message(this,error(e));}});}
+    /** 「我的」页里「首页推荐栏目」的副标题：列出前几个栏目名 */
+    private String categorySummary(){
+        List<DoubanCategories.Cat> cats=DoubanCategories.list(store);
+        StringBuilder text=new StringBuilder();
+        for(int n=0;n<cats.size()&&n<3;n++){if(n>0)text.append("、");text.append(cats.get(n).name);}
+        if(cats.size()>3)text.append(" 等 "+cats.size()+" 栏");
+        return "首页展示："+text+"（可增删改）";
+    }
+    /** 关掉旧弹框后按最新栏目列表重开：不在按钮回调里直接叠弹框，post 到下一轮消息队列 */
+    private void reopenCategories(){
+        new Handler(Looper.getMainLooper()).post(()->{if(!isFinishing()&&!isDestroyed())categorySettings();});
+    }
+    /** 首页推荐栏目管理：列出当前栏目，可添加、上移、下移、编辑、删除、恢复默认 */
+    private void categorySettings(){
+        if(isFinishing()||isDestroyed())return;
+        if(categoryDialog!=null&&categoryDialog.isShowing())categoryDialog.dismiss();
+        if(categorySubtitle!=null)categorySubtitle.setText(categorySummary());
+        List<DoubanCategories.Cat> cats=DoubanCategories.list(store);
+        LinearLayout body=Ui.column(this);
+        body.addView(Ui.label(this,"首页按下面这些栏目展示豆瓣推荐，最多 "+DoubanCategories.MAX+" 栏。自定义后每个栏目可改名、换类型或换标签；恢复默认回到「热门电影」「热播剧集」。",12,Ui.MUTED));
+        body.addView(Ui.gap(this,8));
+        LinearLayout tools=Ui.row(this);
+        tools.addView(Ui.primary(this,"添加栏目",()->editCategory(-1)));
+        tools.addView(Ui.soft(this,"恢复默认",()->UiDialog.confirm(this,"恢复默认栏目？","首页将回到「热门电影」和「热播剧集」两栏。","取消","恢复默认",()->{DoubanCategories.reset(store);categorySubtitle.setText(categorySummary());categorySettings();})));
+        HorizontalScrollView toolScroll=new HorizontalScrollView(this);toolScroll.setHorizontalScrollBarEnabled(false);toolScroll.addView(tools);
+        body.addView(toolScroll);
+        body.addView(Ui.gap(this,8));
+        LinearLayout rows=Ui.column(this);
+        View firstFocus=null;
+        for(int n=0;n<cats.size();n++){
+            final int index=n;
+            final DoubanCategories.Cat cat=cats.get(n);
+            // 每家栏目占两行：上行「名称 + 类型/标签」，下行放操作按钮 —— 手机窄屏上四个按钮也不会把栏目名挤没
+            LinearLayout row=Ui.column(this);
+            LinearLayout words=Ui.row(this);
+            TextView title=Ui.label(this,cat.name,15,Ui.TEXT);title.setSingleLine(true);title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            words.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+            words.addView(Ui.label(this,(cat.type.equals("tv")?"剧集":"电影")+" · 标签「"+cat.tag+"」",12,Ui.MUTED));
+            row.addView(words);
+            LinearLayout acts=Ui.row(this);
+            if(n>0){Button up=Ui.soft(this,"上移",()->moveCategory(index,-1));up.setContentDescription("上移栏目 "+cat.name);acts.addView(up);}
+            if(n<cats.size()-1){Button down=Ui.soft(this,"下移",()->moveCategory(index,1));down.setContentDescription("下移栏目 "+cat.name);acts.addView(down);}
+            Button edit=Ui.soft(this,"编辑",()->editCategory(index));edit.setContentDescription("编辑栏目 "+cat.name);acts.addView(edit);
+            Button delete=Ui.soft(this,"删除",()->UiDialog.confirm(this,"删除栏目「"+cat.name+"」？","只是首页不再展示这一栏，不影响任何片源。","取消","删除",()->{List<DoubanCategories.Cat> next=new ArrayList<>(DoubanCategories.list(store));if(index<next.size())next.remove(index);try{DoubanCategories.save(store,next);}catch(Exception ignored){}categorySubtitle.setText(categorySummary());categorySettings();}));delete.setContentDescription("删除栏目 "+cat.name);acts.addView(delete);
+            row.addView(acts);
+            if(firstFocus==null)firstFocus=edit;
+            rows.addView(row);rows.addView(Ui.gap(this,6));
+        }
+        ScrollView scroll=new ScrollView(this);scroll.setClipToPadding(false);scroll.addView(rows);
+        int rowHeight=Ui.dp(this,100),wanted=Ui.dp(this,Ui.tv(this)?420:300);
+        int height=Math.min(wanted,rowHeight*Math.max(cats.size(),1)+Ui.dp(this,8));
+        body.addView(scroll,new LinearLayout.LayoutParams(-1,height));
+        Dialog dialog=UiDialog.custom(this,"首页推荐栏目",body,null,null);
+        categoryDialog=dialog;
+        // 默认焦点落在第一栏的「编辑」，而不是最下方的「关闭」：遥控器少按好几下
+        if(firstFocus!=null)firstFocus.requestFocus();
+    }
+    private void moveCategory(int index,int delta){
+        List<DoubanCategories.Cat> cats=new ArrayList<>(DoubanCategories.list(store));
+        int to=index+delta;
+        if(index<0||index>=cats.size()||to<0||to>=cats.size())return;
+        Collections.swap(cats,index,to);
+        try{DoubanCategories.save(store,cats);}catch(Exception ignored){}
+        reopenCategories();
+    }
+    /** 添加（at<0）或编辑第 at 栏：名称 + 电影/剧集 + 豆瓣标签；常用标签点一下就填进输入框 */
+    private void editCategory(int at){
+        List<DoubanCategories.Cat> cats=DoubanCategories.list(store);
+        final DoubanCategories.Cat old=at>=0&&at<cats.size()?cats.get(at):null;
+        if(at<0&&cats.size()>=DoubanCategories.MAX){Ui.message(this,"最多 "+DoubanCategories.MAX+" 个栏目，先删掉不用的再添加");return;}
+        LinearLayout fields=Ui.column(this);int p=Ui.dp(this,18);fields.setPadding(p,p,p,p);
+        EditText name=Ui.input(this,"栏目名称，如：高分悬疑");
+        name.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(DoubanCategories.MAX_NAME)});
+        EditText tag=Ui.input(this,"豆瓣标签，如：热门、悬疑、日剧");
+        tag.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(DoubanCategories.MAX_TAG)});
+        final String[] type={old!=null?old.type:"movie"};
+        fields.addView(Ui.label(this,"名称",13,Ui.MUTED));fields.addView(Ui.gap(this,6));fields.addView(name);fields.addView(Ui.gap(this,10));
+        fields.addView(Ui.label(this,"类型",13,Ui.MUTED));fields.addView(Ui.gap(this,6));
+        final LinearLayout typeRow=Ui.row(this);
+        typeRow.addView(Ui.chipOutline(this,"电影",type[0].equals("movie"),()->{type[0]="movie";markChip(typeRow,0);}));
+        typeRow.addView(Ui.chipOutline(this,"剧集",type[0].equals("tv"),()->{type[0]="tv";markChip(typeRow,1);}));
+        fields.addView(typeRow);fields.addView(Ui.gap(this,10));
+        fields.addView(Ui.label(this,"豆瓣标签",13,Ui.MUTED));fields.addView(Ui.gap(this,6));fields.addView(tag);fields.addView(Ui.gap(this,10));
+        fields.addView(Ui.label(this,"常用标签（点一下填进标签框）",12,Ui.MUTED));fields.addView(Ui.gap(this,6));
+        LinearLayout chips=Ui.row(this);
+        Set<String> presets=new LinkedHashSet<>();presets.addAll(Arrays.asList(DoubanCategories.MOVIE_TAGS));presets.addAll(Arrays.asList(DoubanCategories.TV_TAGS));
+        for(final String preset:presets)chips.addView(Ui.chipOutline(this,preset,false,()->tag.setText(preset)));
+        HorizontalScrollView chipScroll=new HorizontalScrollView(this);chipScroll.setHorizontalScrollBarEnabled(false);chipScroll.addView(chips);
+        fields.addView(chipScroll);
+        if(old!=null){name.setText(old.name);tag.setText(old.tag);}
+        Dialog form=UiDialog.form(this,at<0?"添加栏目":"编辑栏目",fields,"取消","保存",()->{
+            String newName=name.getText().toString().trim(),newTag=tag.getText().toString().trim();
+            if(newName.isEmpty()){name.setError("请输入栏目名称");return false;}
+            if(newTag.isEmpty()){tag.setError("请输入豆瓣标签");return false;}
+            List<DoubanCategories.Cat> next=new ArrayList<>(DoubanCategories.list(store));
+            boolean replaced=false;
+            if(old!=null)for(int n=0;n<next.size();n++){
+                DoubanCategories.Cat current=next.get(n);
+                if(current.id.equals(old.id)){next.set(n,new DoubanCategories.Cat(old.id,newName,type[0],newTag));replaced=true;break;}
+            }
+            if(!replaced){if(old!=null)return false;next.add(new DoubanCategories.Cat("",newName,type[0],newTag));}
+            try{DoubanCategories.save(store,next);}catch(Exception e){Ui.message(this,error(e));return false;}
+            if(categorySubtitle!=null)categorySubtitle.setText(categorySummary());
+            return true;
+        });
+        // 无论保存还是取消，表单关掉后都把栏目列表按最新内容重新摆出来
+        form.setOnDismissListener(d->{if(!isFinishing()&&!isDestroyed())reopenCategories();});
+    }
     private void privacy(){LinearLayout body=Ui.column(this);Ui.padding(body,4);body.addView(Ui.label(this,"源配置、收藏、观看记录和搜索历史保存在设备本地。应用不设置账号，不收集遥测，也没有内置广告。搜索、推荐、封面和播放请求会直接发送到你配置的源及推荐服务。\n\n推荐使用豆瓣接口，失败时尝试已配置的 CMS 源；图片会缓存到应用私有目录。配置导出由你选择文件位置，卸载应用会删除本地数据。\n\n本项目基于 LibreSpark/LibreTV，按 AGPL-3.0-or-later 提供源码。Media3 使用 Apache-2.0；兼容版 CA 数据使用 MPL-2.0。",14,Ui.MUTED));UiDialog.custom(this,"隐私与开源",body,"完整许可",()->{try(InputStream in=getAssets().open("LICENSE.txt");ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[4096];int read;while((read=in.read(b))!=-1)out.write(b,0,read);LinearLayout text=Ui.column(this);text.addView(Ui.label(this,out.toString("UTF-8"),12,Ui.MUTED));UiDialog.custom(this,"开源许可",text,null,null);}catch(Exception e){Ui.message(this,"许可见源码仓库");}});}
     private void reset(String next){
         // 换页时把搜索框上的手机输入二维码一并收掉：它的定位是相对当前搜索框算的，留着就错位了
@@ -489,7 +615,8 @@ public final class MainActivity extends Activity {
         searchAction=action;
         // 电视上用遥控器打片名要按几十下方向键：搜索框一拿到焦点就在下面挂个二维码，
         // 手机上打完词发回来（页面上那个「在电视上搜索」直接触发的就是 action）。
-        // 手机端自己就有键盘，不挂。焦点进出由 syncSearchTip() 统一处理。
+        // 手机端自己就有键盘，不挂；电视形态但已检测到过触控操作的（手机/平板/触屏设备），也不挂。
+        // 焦点进出由 syncSearchTip() 统一处理。
         if(Ui.tv(this))query.post(this::syncSearchTip);
     }
 
@@ -505,7 +632,8 @@ public final class MainActivity extends Activity {
     private void syncSearchTip(){
         if(!Ui.tv(this)||isFinishing()||isDestroyed())return;
         View field=searchFieldView;
-        if(field!=null&&field.hasFocus()){
+        // 检测到过触控操作后就不再挂扫码卡片：能直接点屏幕打字，不需要扫码
+        if(field!=null&&field.hasFocus()&&!LibreTvApplication.touchUsed(this)){
             if(searchTip==null)showSearchQr(field);
         }else{
             boolean visible=searchTip!=null;
@@ -523,7 +651,7 @@ public final class MainActivity extends Activity {
      * 焦点始终留在搜索框里。
      */
     private void showSearchQr(View anchor){
-        if(searchTip!=null||isFinishing()||isDestroyed()||anchor==null)return;
+        if(searchTip!=null||isFinishing()||isDestroyed()||anchor==null||LibreTvApplication.touchUsed(this))return;
         ViewGroup host=(ViewGroup)findViewById(android.R.id.content);
         if(host==null)return;
         LinearLayout card=Ui.column(this);
@@ -1429,9 +1557,10 @@ public final class MainActivity extends Activity {
         LinearLayout body=Ui.column(this);mainScroll=Ui.scroll(this,body);content.addView(mainScroll,new LinearLayout.LayoutParams(-1,0,1));
         body.addView(headingWithConfig("在线订阅 · "+subs.size()));
         body.addView(Ui.gap(this,12));
-        body.addView(Ui.label(this,"填一个清单地址（LibreTV 清单 / TVBox 单仓 / 裸数组均可），启动时和每 6 小时自动拉取合并。订阅里删掉的源会同步移除。",13,Ui.MUTED));
+        int refreshHours=Subscriptions.refreshHours(store);
+        body.addView(Ui.label(this,"填一个清单地址（LibreTV 清单 / TVBox 单仓 / 裸数组均可），"+Subscriptions.refreshNote(refreshHours)+"。订阅里删掉的源会同步移除。",13,Ui.MUTED));
         body.addView(Ui.gap(this,12));
-        LinearLayout tools=Ui.row(this);tools.addView(Ui.primary(this,"添加订阅",this::addSubscription));tools.addView(Ui.soft(this,"立即全部更新",()->syncSubscriptions(true)));tools.addView(Ui.soft(this,"返回源管理",this::sources));
+        LinearLayout tools=Ui.row(this);tools.addView(Ui.primary(this,"添加订阅",this::addSubscription));tools.addView(Ui.soft(this,"自动更新："+Subscriptions.refreshLabel(refreshHours),this::pickSubInterval));tools.addView(Ui.soft(this,"立即全部更新",()->syncSubscriptions(true)));tools.addView(Ui.soft(this,"返回源管理",this::sources));
         HorizontalScrollView rowScroll=new HorizontalScrollView(this);rowScroll.setHorizontalScrollBarEnabled(false);rowScroll.setTag("h:subTools");rowScroll.addView(tools);body.addView(rowScroll);
         body.addView(Ui.gap(this,14));
         if(subs.isEmpty()){
@@ -1458,6 +1587,18 @@ public final class MainActivity extends Activity {
             body.addView(card);body.addView(Ui.gap(this,10));
         }
         status.setText(subs.isEmpty()?"支持 LibreTV 清单、TVBox 单仓和裸数组三种格式":"点击「立即全部更新」可手动拉取；停用的源不会被重新打开");
+    }
+    /** 选择订阅的自动刷新周期：仅手动 / 每 1、3、6、12、24 小时 */
+    private void pickSubInterval(){
+        final int[] hours={0,1,3,6,12,24};
+        String[] labels={"仅手动更新","每 1 小时","每 3 小时","每 6 小时（默认）","每 12 小时","每 24 小时"};
+        int current=Subscriptions.refreshHours(store),checked=0;
+        for(int n=0;n<hours.length;n++)if(hours[n]==current)checked=n;
+        UiDialog.list(this,"订阅自动更新周期",labels,checked,n->{
+            Subscriptions.setRefreshHours(store,hours[n]);
+            if(page.equals("subs"))subscriptions();
+            Ui.toast(this,"订阅自动更新："+Subscriptions.refreshLabel(hours[n]));
+        });
     }
     /** 相对时间：几秒前 / 几分钟前 / 几小时前 / 几天前。 */
     private static String ago(long time){
@@ -1657,15 +1798,31 @@ public final class MainActivity extends Activity {
         UiDialog.form(this,at<0?"添加源":"编辑源",fields,"取消","保存",()->{String address=Catalog.httpUrl(url.getText().toString(),null);if(address==null){url.setError("请输入有效的 HTTP/HTTPS 地址");return false;}try{JSONObject item=new JSONObject().put("name",name.getText().toString().trim().isEmpty()?"自定义源":name.getText().toString().trim()).put("url",address).put("type",typeIndex[0]==0?"live":"vod");if(at>=0)array.put(at,item);else array.put(item);store.put("sources",array);sources();return true;}catch(Exception e){Ui.message(this,error(e));return false;}});
     }
     private void testSource(JSONObject source){Ui.toast(this,"正在检测…");int token=generation;tasks.add(workers.submit(()->{Probe.Session session=new Probe.Session();Catalog.Item item=new Catalog.Item();item.title=source.optString("name");item.source=source.optString("url");item.live=source.optString("type").equals("live");item.url=item.live?item.source:cmsUrl(item.source,"videolist",null,null);Probe.Result result=session.check(item,true);session.cancel();runOnUiThread(()->{JSONObject health=store.object("source-health");try{health.put(item.source,result.json());store.putObject("source-health",health);}catch(Exception ignored){}if(!current(token))return;if(page.equals("sources"))sources();Ui.message(this,result.ok?"可连接 · "+result.count+" 项 · "+result.millis+" ms":"检测失败："+result.error);});}));}
-    private void transfer(){UiDialog.list(this,"源配置迁移",new String[]{"导入 JSON 文件","导出配置、收藏和记录"},-1,n->{Intent intent=n==0?new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE):new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,"LibreTV-App-settings.json");startActivityForResult(intent,n==0?21:22);});}
+    private void transfer(){UiDialog.list(this,"源配置迁移",new String[]{"导入 JSON 文件","导出配置、收藏和记录","导出为 TVBox 订阅"},-1,n->{Intent intent=n==0?new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE):new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,n==1?"LibreTV-App-settings.json":"LibreTV-TVBox.json");startActivityForResult(intent,n==0?21:n==1?22:23);});}
     @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(result!=RESULT_OK||data==null||data.getData()==null)return;try{
         if(request==22){JSONObject json=new JSONObject().put("version",1).put("sources",store.array("sources")).put("favorites",store.array("favorites")).put("history",store.array("history")).put("positions",store.exportPositions()).put("preferences",store.object("preferences"));try(OutputStream out=getContentResolver().openOutputStream(data.getData())){out.write(json.toString(2).getBytes("UTF-8"));}Ui.toast(this,"已导出配置");}
+        else if(request==23){
+            // 导出为 TVBox 订阅：只带当前启用的源；没有可导出的源时不要留下一个空文件
+            JSONObject tvbox=TvboxExport.build(store.array("sources"));
+            int sites=tvbox.optJSONArray("sites").length(),lives=tvbox.optJSONArray("lives").length();
+            if(sites+lives==0)throw new IOException("没有已启用的点播或直播源可导出");
+            try(OutputStream out=getContentResolver().openOutputStream(data.getData())){out.write(tvbox.toString(2).getBytes("UTF-8"));}
+            Ui.toast(this,"已导出 TVBox 订阅："+sites+" 个点播站点、" +lives+" 个直播源");
+        }
         else if(request==21){ByteArrayOutputStream out=new ByteArrayOutputStream();try(InputStream in=getContentResolver().openInputStream(data.getData())){byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1){if(out.size()+n>2*1024*1024)throw new IOException("配置超过 2 MB");out.write(b,0,n);}}JSONObject j=new JSONObject(out.toString("UTF-8"));JSONArray imported=new JSONArray();appendSources(imported,j.optJSONArray("sources"),"vod");appendSources(imported,j.optJSONArray("liveSources"),"live");JSONObject settings=j.optJSONObject("settings");JSONObject desktop=j.optJSONObject("data");if(desktop!=null&&desktop.optString("libretv-settings").length()>0){JSONObject wrapped=new JSONObject(desktop.optString("libretv-settings"));settings=wrapped.optJSONObject("state");}if(settings!=null){appendSources(imported,settings.optJSONArray("customAPIs"),"vod");appendSources(imported,settings.optJSONArray("liveSubscriptions"),"live");}if(imported.length()==0)throw new IOException("配置中没有有效的源");UiDialog.confirm(this,"导入 "+imported.length()+" 个源？","将替换当前源配置，本地收藏与记录不受影响。","取消","导入",()->{store.put("sources",imported);if(j.optJSONArray("favorites")!=null)store.put("favorites",j.optJSONArray("favorites"));if(j.optJSONArray("history")!=null)store.put("history",j.optJSONArray("history"));store.importPositions(j.optJSONObject("positions"));if(j.optJSONObject("preferences")!=null)store.putObject("preferences",j.optJSONObject("preferences"));sources();});}
     }catch(Exception e){Ui.message(this,"操作失败："+error(e));}}
     private void appendSources(JSONArray out,JSONArray sources,String fallback)throws JSONException{if(sources==null)return;for(int n=0;n<sources.length();n++){JSONObject s=sources.optJSONObject(n);if(s==null||Catalog.httpUrl(s.optString("url"),null)==null)continue;String type=s.optString("type",fallback);out.put(new JSONObject().put("name",s.optString("name","导入的源")).put("url",s.optString("url")).put("type",type.equals("live")?"live":"vod").put("enabled",s.optBoolean("enabled",true)));}}
-    private void about(){LinearLayout body=Ui.column(this);body.addView(Ui.label(this,"静观 TV · 非官方 LibreTV 客户端\n手机触屏 / Android TV 遥控器通用\n最低 Android 5.0，Android 8.0 及以上自动使用系统证书库\n\n支持 HTTP/HTTPS M3U、Apple CMS JSON 和原生 HLS/MP4 播放。量子、非凡、光速等网页分享线路会在播放前自动解析成 m3u8 直链；不支持 Spider 引擎。\n\n在线订阅：可在「源管理 → 订阅」里填写清单地址，启动时与每 6 小时自动同步，改源无需重装。\n\n上游：LibreSpark/LibreTV\n许可：AGPL-3.0-or-later\n原生 Android 端：2026-10-25\n本软件按原样提供，不作担保。源码和许可可在仓库查看。",14,Ui.MUTED));
+    private void about(){LinearLayout body=Ui.column(this);body.addView(Ui.label(this,"静观 TV · 非官方 LibreTV 客户端\n手机触屏 / Android TV 遥控器通用\n最低 Android 5.0，Android 8.0 及以上自动使用系统证书库\n\n支持 HTTP/HTTPS M3U、Apple CMS JSON 和原生 HLS/MP4 播放。量子、非凡、光速等网页分享线路会在播放前自动解析成 m3u8 直链；不支持 Spider 引擎。\n\n在线订阅：可在「源管理 → 订阅」里填写清单地址，启动时与按设定周期（默认每 6 小时，也可设为仅手动）自动同步，改源无需重装。\n\n首页推荐栏目：在「我的 → 首页推荐栏目」里可自定义栏目名称、类型（电影/剧集）与豆瓣标签，最多 20 栏。\n\nTVBox 导出：在「源管理 → 导入导出 → 导出为 TVBox 订阅」可把已启用的源导出成 TVBox 可用的 JSON 订阅。\n\n上游：LibreSpark/LibreTV\n许可：AGPL-3.0-or-later\n原生 Android 端：2026-10-25\n本软件按原样提供，不作担保。源码和许可可在仓库查看。",14,Ui.MUTED));
         UiDialog.custom(this,getString(R.string.app_name)+" "+BuildConfig.VERSION_NAME,body,"源码与许可",()->{try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://github.com/wangshaojie/LibreTV-App")));}catch(ActivityNotFoundException e){Ui.message(this,"此设备未安装浏览器，请用手机或电脑访问：\nhttps://github.com/wangshaojie/LibreTV-App");}});}
     private String error(Throwable e){if(e==null)return "未知原因";return e.getMessage()==null||e.getMessage().isEmpty()?e.getClass().getSimpleName():e.getMessage();}
+    /**
+     * 触控检测：MainActivity 窗口里任何一次手指触摸都会先经过这里。
+     * 首次检测到触控时立刻收起已经挂出来的扫码卡片（是否顺带停掉配置服务由 syncSearchTip 统一判断）。
+     */
+    @Override public boolean dispatchTouchEvent(MotionEvent ev){
+        if(LibreTvApplication.noteTouch(this,ev)&&searchTip!=null)syncSearchTip();
+        return super.dispatchTouchEvent(ev);
+    }
     @Override protected void onResume(){super.onResume();if(store==null)return;channelHealth=store.object("channel-health");
         // 这些页面会因为数据变化（收藏、源状态）需要重建；重建后由快照把滚动位置和焦点还原回去
         if(page.equals("favorites")||page.equals("history"))saved(page);else if(page.equals("sources"))sources();else if(page.equals("subs"))subscriptions();else if(page.equals("my"))mine();else if(page.equals("live"))filter();}

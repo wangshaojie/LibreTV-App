@@ -4,6 +4,8 @@ import android.app.Application;
 import android.content.Context;
 import android.os.Build;
 import android.util.Log;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -21,6 +23,31 @@ public final class LibreTvApplication extends Application {
      * 而很多崩溃只在特定页面成立。多记这一行，回传日志时就能少猜一半。
      */
     static volatile String scene="";
+    /** 是否检测到过触控操作（手机/平板/触屏电视）。只要触发过一次，就不再显示搜索框的「手机扫码输入」二维码。 */
+    private static boolean touchUsed;
+    /** 是否已从 SharedPreferences 读过 touch-input（懒加载，首次调用时读） */
+    private static boolean touchLoaded;
+    /** 读「是否用过触控」：读一次就缓存在静态变量里，之后不再碰 SharedPreferences */
+    static synchronized boolean touchUsed(Context context){
+        if(!touchLoaded){
+            touchUsed=context.getSharedPreferences("libretv",Context.MODE_PRIVATE).getBoolean("touch-input",false);
+            touchLoaded=true;
+        }
+        return touchUsed;
+    }
+    /**
+     * 记录一次触控操作。只认手指触摸屏的按下事件：鼠标、遥控器方向键、实体按键都不算。
+     * 返回 true 表示这是首次检测到触控（调用方借此立刻收起正在显示的二维码）；
+     * 一旦记下就写入 SharedPreferences（key: touch-input），重启软件后依然有效。
+     */
+    static synchronized boolean noteTouch(Context context,MotionEvent ev){
+        if(ev==null||ev.getActionMasked()!=MotionEvent.ACTION_DOWN)return false;
+        if((ev.getSource()&InputDevice.SOURCE_TOUCHSCREEN)==0)return false;
+        if(touchUsed(context))return false;
+        touchUsed=true;touchLoaded=true;
+        context.getSharedPreferences("libretv",Context.MODE_PRIVATE).edit().putBoolean("touch-input",true).apply();
+        return true;
+    }
     @Override public void onCreate(){
         super.onCreate();
         // 先装崩溃记录器，再做别的初始化 —— 越早装上，越可能记到真正的第一现场。

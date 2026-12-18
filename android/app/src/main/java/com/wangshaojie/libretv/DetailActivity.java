@@ -28,6 +28,8 @@ public final class DetailActivity extends Activity {
     private Store store;private List<Catalog.Item> selected=new ArrayList<>();
     /** 请求代次：切源时递增，旧请求的结果回来后直接丢弃，避免覆盖新源的线路 */
     private int generation=0;
+    /** 触控检测：详情页里摸过屏幕也算「用过触控」，回到首页后不再显示扫码卡片。 */
+    @Override public boolean dispatchTouchEvent(MotionEvent ev){LibreTvApplication.noteTouch(this,ev);return super.dispatchTouchEvent(ev);}
     @Override public void onCreate(Bundle saved){super.onCreate(saved);LibreTvApplication.scene="detail";store=new Store(this);if(Ui.tv(this))setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         try{item=Catalog.Item.from(new JSONObject(getIntent().getStringExtra("item")));}catch(Exception e){finish();return;}
         try{JSONArray array=new JSONArray(getIntent().getStringExtra("choices"));for(int n=0;n<array.length();n++)if(array.optJSONObject(n)!=null)choices.add(Catalog.Item.from(array.optJSONObject(n)));}catch(Exception ignored){}

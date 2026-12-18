@@ -927,6 +927,8 @@ public final class PlayerActivity extends Activity {
     @Override protected void onResume(){super.onResume();}
     @Override protected void onPause(){endHoldSeek();super.onPause();}
     @Override protected void onStop(){endHoldSeek();endBuffering();ui.removeCallbacks(bufferWatch);save();releasePlayer();if(video!=null)video.setKeepScreenOn(false);super.onStop();}
+    /** 触控检测：播放页里点过屏幕（进度条、暂停等）也算「用过触控」，回到首页后不再显示扫码卡片。 */
+    @Override public boolean dispatchTouchEvent(MotionEvent ev){LibreTvApplication.noteTouch(this,ev);return super.dispatchTouchEvent(ev);}
     @Override public boolean dispatchKeyEvent(KeyEvent event){
         if(mediaKey(event))return true;
         // 长按快进的「松手」必须无条件收尾。
