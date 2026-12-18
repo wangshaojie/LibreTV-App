@@ -315,8 +315,9 @@ final class Ui {
      *   ↑ 浅灰底                          ↑ 青绿实心 + 白色放大镜
      * 扁平化后两半都是直角色块，中间不留缝、不留描边断口。
      *
-     * 聚焦态：输入区底色换成实心淡青 —— 描边去掉之后只能靠底色区分焦点，
-     * 遥控器把焦点移进输入框时必须能看出来「现在可以打字了」。
+     * 聚焦态：只给输入区四周描一圈青绿边框，内容区仍是白底 ——
+     * 以前整块换成淡青实心，字压在青底上不说，还容易被误以为整个搜索框被选中；
+     * 现在边框一亮就代表「焦点在这里、可以打字了」，输入内容始终在白底上。
      */
     static LinearLayout searchField(Context c,String hint,EditText field,Runnable action){
         LinearLayout row=new LinearLayout(c);row.setOrientation(LinearLayout.HORIZONTAL);
@@ -335,8 +336,8 @@ final class Ui {
         //      比图标本身还显眼，看着像禁用按钮。
         //   2) Button 的文本块会预留 compoundDrawablePadding，图标不在正中，
         //      所以改用 ImageButton（ImageView 自己居中），跟搜索按钮一致。
-        //   3) × 的颜色要跟着底色走：输入区聚焦时底色是青绿，× 用白；
-        //      没聚焦时底色是浅灰，× 用深青。深青压在青绿底上看不清。
+        //   3) 输入区聚焦时只是加一圈边框、内部仍是白底，所以 × 始终用深青；
+        //      若跟着焦点换成白色，白 × 压在白底上会直接看不见。
         ImageButton clear=new ImageButton(c);
         NavIcon cross=new NavIcon("close",dp(c,20),ACCENT_DEEP);
         clear.setImageDrawable(cross);
@@ -350,13 +351,12 @@ final class Ui {
         if(Build.VERSION.SDK_INT>=21)clear.setStateListAnimator(null);
         clear.setOnClickListener(v->{e.setText("");});
         // 聚焦时深青实心方块 + 白图标（扁平化后一律直角，圆形只留给本身就是圆的图标）
-        clear.setOnFocusChangeListener((v,focused)->paintClear(clear,cross,e));
 
         // 容器右边不留内边距 —— 输入区必须和青绿按钮严丝合缝；
         // × 与按钮之间的空隙由 × 按钮自身的右内边距提供
         LinearLayout input=new LinearLayout(c);input.setOrientation(LinearLayout.HORIZONTAL);input.setGravity(Gravity.CENTER_VERTICAL);
         input.setPadding(dp(c,6),0,0,0);
-        input.setBackground(searchInput(r,false));
+        input.setBackground(searchInput(c,r,false));
         input.addView(e,new LinearLayout.LayoutParams(0,-1,1));
         // × 是一个 40dp 的方块，垂直居中；聚焦时的深青底不会撑成整条高
         LinearLayout.LayoutParams clearLp=new LinearLayout.LayoutParams(dp(c,40),dp(c,40));
@@ -387,8 +387,14 @@ final class Ui {
         row.addView(go,goLp);
 
         // 聚焦输入框时输入区换底色；× 的颜色跟着底色重新算一次
+        // 焦点在输入框里、或落到 × 上都算「焦点在这个搜索框上」，边框都要亮；
+        // × 自己被选中时的深青底由 paintClear 单独负责，和边框互不影响。
         e.setOnFocusChangeListener((v,focused)->{
-            input.setBackground(searchInput(r,focused));
+            input.setBackground(searchInput(c,r,focused||clear.isFocused()));
+            paintClear(clear,cross,e);
+        });
+        clear.setOnFocusChangeListener((v,focused)->{
+            input.setBackground(searchInput(c,r,focused||e.isFocused()));
             paintClear(clear,cross,e);
         });
         // 有文字才显示清除按钮；文字变化时同步
@@ -405,10 +411,9 @@ final class Ui {
     /**
      * 清除按钮 × 的底色与图标色。
      *
-     * 两块底色决定图标色：
+     * 两条规则决定图标色：
      *   × 自己被选中 → 深青实心方块 + 白色图标（焦点必须一眼可见）
-     *   输入区聚焦   → 底色是青绿，× 必须是白的，深青压青绿看不清
-     *   其余         → 底色是浅灰，× 用深青
+     *   其余         → 输入区内部一律白底（焦点只靠外圈边框表现），× 用深青
      *
      * 输入框和 × 会互相抢焦点，两个焦点监听都调它，按当前焦点状态重算一遍，
      * 谁最后触发谁说了算 —— 不依赖事件先后顺序。
@@ -416,17 +421,19 @@ final class Ui {
     private static void paintClear(ImageButton clear,NavIcon cross,EditText e){
         if(clear.isFocused()){clear.setBackground(shape(ACCENT_DEEP,0));cross.setColor(ON_ACCENT);return;}
         clear.setBackground(null);
-        cross.setColor(e.isFocused()?ON_ACCENT:ACCENT_DEEP);
+        cross.setColor(ACCENT_DEEP);
     }
     /**
-     * 输入区背景：纯色块，直角无描边。
+     * 输入区背景：白底直角块；聚焦时只加一圈青绿描边，内部保持白底。
      *
-     * 聚焦态换成实心淡青块 —— 描边去掉之后只能靠底色区分焦点，
-     * 「现在可以打字了」这件事必须一眼看得出来。
+     * 不再整块换底色：焦点提示交给边框，输入的文字始终压在白底上，
+     * 既看得清内容，也能一眼看出「这个框现在有焦点」。
+     * 描边粗细按形态区分，电视上离得远、加粗一档更明显。
      */
-    private static android.graphics.drawable.Drawable searchInput(int radius,boolean focused){
+    private static android.graphics.drawable.Drawable searchInput(Context c,int radius,boolean focused){
         GradientDrawable d=new GradientDrawable();
-        d.setColor(focused?ACCENT_LIGHT:Color.rgb(238,235,228));
+        d.setColor(SURFACE);
+        if(focused)d.setStroke(dp(c,tv(c)?3:2),ACCENT_DEEP);
         return d;
     }
     /** 搜索按钮背景：常态淡青块 + 深青图标；聚焦时才转深青实心，遥控器下焦点才明显 */
