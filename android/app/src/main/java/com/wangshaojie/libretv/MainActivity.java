@@ -27,6 +27,8 @@ public final class MainActivity extends Activity {
     private View searchFieldView;
     /** 当前页搜索框按「搜索」时该干什么 —— 网页上发回来的词直接跑它 */
     private Runnable searchAction;
+    /** 搜索框聚焦时浮出的「手机打字」二维码卡片；null 表示没显示 */
+    private LinearLayout searchTip;
     /**
      * 「我的」页右上角那张配置二维码。
      *
@@ -177,6 +179,9 @@ public final class MainActivity extends Activity {
         pageTitle=Ui.heading(this,"");pageTitle.setGravity(Gravity.CENTER_VERTICAL);header.addView(pageTitle,new LinearLayout.LayoutParams(0,Ui.dp(this,52),1));main.addView(header);
         content=Ui.column(this);main.addView(content,new LinearLayout.LayoutParams(-1,0,1));status=Ui.label(this,"",12,Ui.MUTED);status.setMaxLines(2);status.setPadding(0,Ui.dp(this,6),0,Ui.dp(this,8));main.addView(status);
         root.addView(main,tv?new LinearLayout.LayoutParams(0,-1,1):new LinearLayout.LayoutParams(-1,0,1));
+        // 搜索框上的手机输入二维码跟着焦点走：整棵树的焦点一变就重新判断一次。
+        // 监听挂在 content 上（它整个进程只建这一份，reset() 只清子视图），不会重复注册。
+        content.post(()->content.getViewTreeObserver().addOnGlobalFocusChangeListener((old,now)->syncSearchTip()));
         // 手机端导航在底部，电视端在左侧
         if(!tv)root.addView(navWrap,new LinearLayout.LayoutParams(-1,Ui.dp(this,72)));setContentView(root);channelHealth=store.object("channel-health");restorePage(b);
         if(!tv){root.setFocusableInTouchMode(true);root.requestFocus();}
@@ -532,6 +537,8 @@ public final class MainActivity extends Activity {
         image.setImageBitmap(code);
         image.setScaleType(ImageView.ScaleType.FIT_CENTER);
         image.setBackground(Ui.qrFocus(this));
+        int pad=Ui.dp(this,6);
+        image.setPadding(pad,pad,pad,pad);
         Ui.focusable(image,this);
         image.setClickable(true);
         image.setContentDescription("扫码改配置：打开放大二维码");
@@ -675,7 +682,9 @@ public final class MainActivity extends Activity {
     }
     private void privacy(){LinearLayout body=Ui.column(this);Ui.padding(body,4);body.addView(Ui.label(this,"源配置、收藏、观看记录和搜索历史保存在设备本地。应用不设置账号，不收集遥测，也没有内置广告。搜索、推荐、封面和播放请求会直接发送到你配置的源及推荐服务。\n\n推荐使用豆瓣接口，失败时尝试已配置的 CMS 源；图片会缓存到应用私有目录。配置导出由你选择文件位置，卸载应用会删除本地数据。\n\n本项目基于 LibreSpark/LibreTV，按 AGPL-3.0-or-later 提供源码。Media3 使用 Apache-2.0；兼容版 CA 数据使用 MPL-2.0。",14,Ui.MUTED));UiDialog.custom(this,"隐私与开源",body,"完整许可",()->{try(InputStream in=getAssets().open("LICENSE.txt");ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[4096];int read;while((read=in.read(b))!=-1)out.write(b,0,read);LinearLayout text=Ui.column(this);text.addView(Ui.label(this,out.toString("UTF-8"),12,Ui.MUTED));UiDialog.custom(this,"开源许可",text,null,null);}catch(Exception e){Ui.message(this,"许可见源码仓库");}});}
     private void reset(String next){
-        // 配置服务只为「我的」页右上角那张二维码而开：切走就关，别在后台白占端口
+        // 换页时把搜索框上的手机输入二维码一并收掉：它的定位是相对当前搜索框算的，留着就错位了
+        hideSearchQr();
+        // 配置服务只为「我的」页二维码或搜索框打字二维码而开：切走就关，别在后台白占端口
         if(!next.equals("my"))stopConfigServer();
         // 先把当前页的视觉状态存下来 —— 无论这次是切换页面还是原地重建
         saveSnapshot();
@@ -685,7 +694,7 @@ public final class MainActivity extends Activity {
         synchronized(tasks){for(Future<?> task:tasks)task.cancel(true);tasks.clear();}
         // 记下当前界面：万一这一步之后崩了，崩溃日志里就能看出用户在哪一屏
         LibreTvApplication.scene="page:"+next;
-        page=next;content.removeAllViews();items.clear();shown.clear();grouped.clear();list=null;query=null;searchFieldView=null;searchAction=null;mineQrBox=null;mineTopLeft=null;mineQrFitPass=0;emptyTitle=null;emptyHint=null;group="全部分组";mainScroll=null;status.setText("");
+        page=next;content.removeAllViews();items.clear();shown.clear();grouped.clear();list=null;query=null;searchFieldView=null;searchAction=null;searchTip=null;mineQrBox=null;mineTopLeft=null;mineQrFitPass=0;emptyTitle=null;emptyHint=null;group="全部分组";mainScroll=null;status.setText("");
         // 上一页没落成的焦点恢复不能跨页生效
         pendingFocus=null;pendingListFocus=-1;
         String selected=next.equals("live")?"live":next.equals("vod")?"vod":next.equals("home")||next.startsWith("catalog")?"home":"my";for(Map.Entry<String,Button> nav:navigation.entrySet())Ui.selectNav(nav.getValue(),nav.getKey().equals(selected));
@@ -715,6 +724,10 @@ public final class MainActivity extends Activity {
         // 搜索框和下面的内容之间留一段空白：贴着排会显得挤成一团
         content.addView(Ui.gap(this,16));
         searchAction=action;
+        // 电视上用遥控器打片名要按几十下方向键：搜索框一拿到焦点就在右侧挂个二维码，
+        // 手机上打完词发回来（页面上那个「在电视上搜索」直接触发的就是 action）。
+        // 手机端自己就有键盘，不挂；检测到过触控操作的设备也不挂。
+        if(Ui.tv(this))query.post(this::syncSearchTip);
     }
 
     /**
@@ -724,8 +737,148 @@ public final class MainActivity extends Activity {
      * 那就先切到点播的搜索页，再填词、再跑这一页的搜索动作，
      * 最后把焦点交到结果列表上 —— 不然焦点还留在搜索框里，一个方向键就要重新打字。
      */
+    // ================= 搜索框上的「手机输入」二维码 =================
+
+    /**
+     * 焦点进出搜索区时同步那张二维码。
+     *
+     * 用视图树的焦点变化来判断，而不是只盯输入框：搜索框这一条里还有
+     * 「清除 ×」和「放大镜」两个可聚焦控件，它们也是搜索框的一部分，
+     * 焦点停在它们身上时二维码不该闪掉。hasFocus() 递归子控件，正好是这个语义。
+     */
+    private void syncSearchTip(){
+        if(!Ui.tv(this)||isFinishing()||isDestroyed())return;
+        View field=searchFieldView;
+        // 检测到过触控操作后就不再挂扫码卡片：能直接点屏幕打字，不需要扫码
+        if(field!=null&&field.hasFocus()&&!LibreTvApplication.touchUsed(this)){
+            if(searchTip==null)showSearchQr(field);
+        }else{
+            boolean visible=searchTip!=null;
+            hideSearchQr();
+            // 服务可能只是为这张二维码开的：焦点走了就关掉；「我的」页那张常驻码还要用，别关
+            if(visible&&!page.equals("my"))stopConfigServer();
+        }
+    }
+
+    /**
+     * 把二维码卡片浮在搜索框正下方。
+     *
+     * 只往 android.R.id.content 这层 FrameLayout 上叠一张卡片，现有布局一个都不动；
+     * 整层（连同卡片里的图文）都不参与焦点，遥控器怎么按都进不来，
+     * 焦点始终留在搜索框里。
+     */
+    private void showSearchQr(View anchor){
+        if(searchTip!=null||isFinishing()||isDestroyed()||anchor==null||LibreTvApplication.touchUsed(this))return;
+        ViewGroup host=(ViewGroup)findViewById(android.R.id.content);
+        if(host==null)return;
+        LinearLayout card=Ui.column(this);
+        card.setPadding(Ui.dp(this,10),Ui.dp(this,10),Ui.dp(this,10),Ui.dp(this,10));
+        card.setBackground(Ui.shape(Ui.ACCENT_SOFT,Ui.LINE));
+        card.setFocusable(false);card.setFocusableInTouchMode(false);card.setClickable(false);
+        card.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        FrameLayout layer=new FrameLayout(this);
+        layer.setFocusable(false);layer.setFocusableInTouchMode(false);layer.setClickable(false);
+        layer.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        layer.addView(card,new FrameLayout.LayoutParams(-2,-2));
+        host.addView(layer,new FrameLayout.LayoutParams(-1,-1));
+        searchTip=card;
+        // 上一次彻底失败过（configGaveUp）就再给一次机会：用户重新把焦点挪回来，说明还想用
+        if(configAddress==null&&configGaveUp){configGaveUp=false;configProblem=null;configStarting=false;}
+        // 先把服务点着（启动是异步的），再画内容 —— 地址到了自己补一遍
+        ensureConfigServer();
+        renderSearchTip();
+    }
+
+    private void hideSearchQr(){
+        LinearLayout tip=searchTip;
+        searchTip=null;
+        if(tip!=null&&tip.getParent() instanceof ViewGroup)((ViewGroup)tip.getParent()).removeView(tip);
+    }
+
+    /** 画卡片内容：拿不到地址时先给一句「正在准备」，随后自动补 */
+    private void renderSearchTip(){
+        final LinearLayout card=searchTip;
+        if(card==null)return;
+        boolean tv=Ui.tv(this);
+        card.removeAllViews();
+        card.addView(Ui.label(this,"在手机上输入片名",tv?17:15,Ui.ACCENT_DEEP));
+        card.addView(Ui.gap(this,4));
+        if(configAddress==null){
+            card.addView(Ui.label(this,configStarting?"正在准备扫码页…":(configProblem==null?"扫码页暂不可用":configProblem),12,Ui.MUTED));
+            card.addView(Ui.gap(this,4));
+            card.addView(Ui.label(this,"电视和手机要在同一个 Wi-Fi",11,Ui.FAINT));
+            positionSearchTip();
+            // 服务是异步启动的，几百毫秒后再补一次；失败就停手，不无限重试
+            card.postDelayed(()->{
+                if(searchTip!=card)return;
+                if(configAddress!=null||configStarting)renderSearchTip();
+            },500);
+            return;
+        }
+        int size=Ui.dp(this,tv?240:160);
+        Bitmap code=QrCode.bitmap(configAddress+"/type",size);
+        if(code!=null){
+            ImageView image=new ImageView(this);
+            image.setImageBitmap(code);
+            image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            image.setBackgroundColor(0xFFFFFFFF);
+            int pad=Ui.dp(this,8);
+            image.setPadding(pad,pad,pad,pad);
+            image.setFocusable(false);
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(size+pad*2,size+pad*2);
+            lp.gravity=Gravity.CENTER_HORIZONTAL;
+            card.addView(image,lp);
+            card.addView(Ui.gap(this,8));
+        }
+        TextView link=Ui.label(this,configAddress,13,Ui.TEXT);
+        link.setGravity(Gravity.CENTER_HORIZONTAL);
+        link.setSingleLine(true);
+        link.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        link.setFocusable(false);
+        card.addView(link);
+        card.addView(Ui.gap(this,3));
+        TextView hint=Ui.label(this,"手机扫码打字，电视自动搜索",12,Ui.MUTED);
+        hint.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.addView(hint);
+        positionSearchTip();
+    }
+
+    /**
+     * 摆放卡片：贴在页面最右侧、搜索框正下方。
+     *
+     * 靠右而不是居中 —— 居中会正好压在「热门电影」那一排海报上，
+     * 右侧那条竖带（顶栏、状态栏都在右边）本来就空，不挡任何东西。
+     * 下边放不下就翻到搜索框上方，上下都不出屏。
+     */
+    private void positionSearchTip(){
+        final LinearLayout card=searchTip;
+        View anchor=searchFieldView;
+        if(card==null||anchor==null)return;
+        ViewGroup host=(ViewGroup)findViewById(android.R.id.content);
+        if(host==null||host.getWidth()==0)return;
+        boolean tv=Ui.tv(this);
+        int cardW=Ui.dp(this,tv?300:260);
+        card.measure(View.MeasureSpec.makeMeasureSpec(cardW,View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED));
+        int cardH=card.getMeasuredHeight();
+        int[] a=new int[2],h=new int[2];
+        anchor.getLocationOnScreen(a);
+        host.getLocationOnScreen(h);
+        int anchorTop=a[1]-h[1],anchorH=anchor.getHeight();
+        int gap=Ui.dp(this,10),pad=Ui.dp(this,12);
+        // 右边距跟内容列一致，卡片右缘正好压在搜索框右缘上
+        int right=Ui.dp(this,tv?28:16);
+        int left=Math.max(pad,host.getWidth()-cardW-right);
+        int top=anchorTop+anchorH+gap;
+        if(top+cardH>host.getHeight()-pad)top=Math.max(pad,anchorTop-cardH-gap);
+        FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(cardW,cardH);
+        lp.setMargins(left,top,0,0);
+        card.setLayoutParams(lp);
+    }
+
     private void onTypedFromPhone(String text){
         if(isFinishing()||isDestroyed())return;
+        hideSearchQr();
         if(query==null||searchAction==null)vod();
         if(query==null)return;
         query.setText(text);
@@ -1445,8 +1598,8 @@ public final class MainActivity extends Activity {
             runOnUiThread(()->{
                 configStarting=false;
                 boolean alive=!isFinishing()&&!isDestroyed();
-                // 只有「我的」页挂着那张常驻二维码，别的页面不需要这个服务
-                boolean wanted=alive&&page.equals("my");
+                // 「我的」页常驻码、搜索框打字码都用这台服务，别的页面不需要
+                boolean wanted=alive&&(page.equals("my")||searchTip!=null);
                 if(server==null||addr==null){
                     configGaveUp=true;
                     // 手上已经有一个在跑的服务，就别被这次失败的兜底重试抹掉
@@ -1454,7 +1607,7 @@ public final class MainActivity extends Activity {
                     configServer=null;configAddress=null;
                     if(wanted){
                         configProblem=fail==null?"配置服务启动失败":fail;
-                        renderMineQr();
+                        if(page.equals("my"))renderMineQr();else renderSearchTip();
                     }
                     return;
                 }
@@ -1469,8 +1622,9 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 configServer=server;configAddress=addr;configProblem=null;
-                // 二维码在「我的」页顶部那一块里，只重画那一格，整页不重建（别把焦点冲掉）
-                renderMineQr();
+                // 二维码在「我的」页顶部那一块里，只重画那一格，整页不重建（别把焦点冲掉）；
+                // 搜索框那张是浮层，同样只重画卡片
+                if(page.equals("my"))renderMineQr();else renderSearchTip();
             });
         });
         }catch(RejectedExecutionException e){
@@ -1802,7 +1956,8 @@ public final class MainActivity extends Activity {
      * 能直接点屏幕打字，何必再掏手机。
      */
     @Override public boolean dispatchTouchEvent(MotionEvent ev){
-        LibreTvApplication.noteTouch(this,ev);
+        // 记下来「这台设备摸得到屏幕」：检测到触控后收起搜索框扫码卡片
+        if(LibreTvApplication.noteTouch(this,ev)&&searchTip!=null)syncSearchTip();
         return super.dispatchTouchEvent(ev);
     }
     @Override protected void onResume(){super.onResume();if(store==null)return;channelHealth=store.object("channel-health");
@@ -1821,7 +1976,7 @@ public final class MainActivity extends Activity {
         if(!page.equals("home")){goTo("home");return;}
         UiDialog.confirm(this,"退出 静观 TV？","退出后将停止记录播放进度，正在播放的内容会中断。","继续浏览","退出应用",this::finish,true);
     }
-    @Override protected void onPause(){stopConfigServer();super.onPause();}
+    @Override protected void onPause(){hideSearchQr();stopConfigServer();super.onPause();}
     @Override protected void onDestroy(){
         stopConfigServer();
         generation++;
