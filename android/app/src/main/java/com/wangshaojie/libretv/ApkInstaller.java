@@ -34,6 +34,17 @@ final class ApkInstaller {
 
     /** 开始安装。调用方负责放到界面线程。 */
     static void install(Activity activity, File apk) {
+        install(activity, apk, null);
+    }
+
+    /**
+     * 开始安装；两条路都被系统挡住时回调 onBlocked，让调用方去引导授权。
+     *
+     * 调用方不该事先用 canRequestPackageInstalls() 判死：有些电视 ROM 没做
+     * 「按应用授权安装未知应用」那一页，这个查询会误报 false，可它的系统安装界面照样能装。
+     * 交给系统实际拒绝，我们再补引导，才不会把能装的机器挡住。
+     */
+    static void install(Activity activity, File apk, Runnable onBlocked) {
         if (apk == null || !apk.isFile()) {
             Ui.message(activity, "安装包不见了，请重新上传");
             return;
@@ -41,13 +52,17 @@ final class ApkInstaller {
         try {
             if (session(activity, apk)) return;
         } catch (Throwable e) {
+            // 会话被拒（典型就是没开「安装未知应用」）：记一笔，退到系统安装界面
             android.util.Log.w("LibreTV-Install", "PackageInstaller 不可用，改用安装界面", e);
         }
         try {
             legacy(activity, apk);
+            return;
         } catch (Throwable e) {
-            Ui.message(activity, "打开安装程序失败：" + e);
+            android.util.Log.w("LibreTV-Install", "系统安装界面也打不开", e);
         }
+        if (onBlocked != null) onBlocked.run();
+        else Ui.message(activity, "打开安装程序失败");
     }
 
     /**
@@ -113,6 +128,9 @@ final class ApkInstaller {
                 String reason = message == null ? "" : message;
                 if (reason.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") || reason.contains("signatures")) {
                     text = "覆盖安装失败：新包和电视上这版的签名不同，只能先卸载旧版再装";
+                } else if (reason.toUpperCase().contains("PERMISSION") || reason.contains("REQUEST_INSTALL_PACKAGES")) {
+                    // 走到这里说明会话确实被「安装未知应用」挡住了：下次上传会弹引导
+                    text = "电视没允许本应用安装应用：重新上传一次，按电视上的引导授权";
                 } else {
                     text = "安装未完成" + (reason.isEmpty() ? "" : "：" + reason);
                 }

@@ -1398,15 +1398,14 @@ public final class MainActivity extends Activity {
          */
         public String installPackage(File apk){
             if(apk==null||!apk.isFile())return "安装包没有保存成功";
-            if(android.os.Build.VERSION.SDK_INT>=26&&!getPackageManager().canRequestPackageInstalls()){
-                runOnUiThread(MainActivity.this::openUnknownSourceSettings);
-                return "电视还没允许本应用「安装未知应用」，已经在电视上打开对应设置，打开开关后再点一次上传";
-            }
+            // 不在这里用 canRequestPackageInstalls() 判死了：不少电视 ROM 压根没做「按应用授权
+            // 安装未知应用」那一页，这个查询会误报 false，而它的系统安装界面照着能装。
+            // 改成真去装，系统真拒了再引导 —— 那才是用户需要看到的提示。
             final File packageFile=apk;
             runOnUiThread(()->{
                 if(isFinishing()||isDestroyed())return;
                 Ui.toast(MainActivity.this,"正在打开安装界面…");
-                ApkInstaller.install(MainActivity.this,packageFile);
+                ApkInstaller.install(MainActivity.this,packageFile,MainActivity.this::openUnknownSourceSettings);
             });
             return null;
         }
@@ -1461,20 +1460,31 @@ public final class MainActivity extends Activity {
             }
         }
     };
-    /** 引导用户去打开「安装未知应用」：电视上这个开关默认是关的。 */
+    /**
+     * 引导用户打开「安装未知应用」。
+     *
+     * 国产 TV ROM 上这一页经常整页缺失，或者 resolve 得到却是个空壳，
+     * 所以不能只试一个 Intent 就罢手：先按 AOSP 的标准入口（按应用），
+     * 再退到应用详情页（有的 ROM 把开关塞在这里），最后退到安全设置；
+     * 三处都不可用才弹框，直接给出 adb 授权命令 —— 那台电视上这是唯一可行的办法。
+     */
     private void openUnknownSourceSettings(){
+        if(isFinishing()||isDestroyed())return;
+        if(android.os.Build.VERSION.SDK_INT>=26&&tryStart(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+            android.net.Uri.parse("package:"+getPackageName()))))return;
+        if(tryStart(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            android.net.Uri.parse("package:"+getPackageName()))))return;
+        if(tryStart(new Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)))return;
+        UiDialog.message(this,"需要允许安装未知应用","这台电视的设置里没有「安装未知应用」这一项（部分电视 ROM 直接把这页去掉了）。\n\n可以临时用电脑连电视执行一条命令授权：\n\nadb shell appops set "+getPackageName()+" REQUEST_INSTALL_PACKAGES allow\n\n授权后重新上传安装包即可；也可以把安装包拷到 U 盘，用电视自带的文件管理器点开安装。");
+    }
+    /** 只在目标设置页确实存在时才跳，避免落到空白页或直接抛 ActivityNotFound */
+    private boolean tryStart(Intent intent){
         try{
-            Intent intent=new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                android.net.Uri.parse("package:"+getPackageName()));
+            if(intent.resolveActivity(getPackageManager())==null)return false;
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             startActivity(intent);
-        }catch(Throwable e){
-            try{
-                startActivity(new Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-            }catch(Throwable ignored){
-                Ui.message(this,"请到 设置 → 安全 → 未知来源 里允许本应用安装");
-            }
-        }
+            return true;
+        }catch(Throwable e){return false;}
     }
 
     private String applySource(String op,JSONObject command)throws Exception{
