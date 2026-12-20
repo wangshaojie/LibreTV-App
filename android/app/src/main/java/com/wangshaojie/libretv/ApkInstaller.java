@@ -112,6 +112,34 @@ final class ApkInstaller {
         activity.startActivity(intent);
     }
 
+    /**
+     * 清掉上一次网页上传留下的安装包。
+     *
+     * 传上来的包一直躺在 cache/update/ 里没人收拾：那是应用私有缓存目录，文件管理器看不见，
+     * 文件名又固定成 update.apk，每次上传只是覆盖 —— 所以真正的浪费只有一处：
+     * 上次装成功之后，那个几十 MB 的包还占着地方。
+     *
+     * 放在启动时收拾最稳（那一刻不可能有上传正在进行，ConfigServer 的连接随进程重建）。
+     * 两道保险防误删：自己的安装会话还没结束（用户正停在系统确认框）就跳过；
+     * 文件是两分钟内刚写下的也不动 —— legacy 那条路上系统安装器可能正读着它。
+     */
+    static void cleanStale(Context context) {
+        try {
+            File dir = new File(context.getCacheDir(), "update");
+            if (!dir.isDirectory()) return;
+            // 上传中断留下的半截文件，肯定没用了，直接清
+            File part = new File(dir, "update.apk.part");
+            try { if (part.isFile()) part.delete(); } catch (Throwable ignored) { }
+            File apk = new File(dir, UpdateProvider.FILE_NAME);
+            if (!apk.isFile()) return;
+            try {
+                if (!context.getPackageManager().getPackageInstaller().getMySessions().isEmpty()) return;
+            } catch (Throwable ignored) { }
+            if (System.currentTimeMillis() - apk.lastModified() < 2 * 60 * 1000L) return;
+            apk.delete();
+        } catch (Throwable ignored) { }
+    }
+
     /** 安装结果：只在电视上弹一句，浏览器那边管不到（那边已经收到「已交给安装器」了）。 */
     public static final class ResultReceiver extends BroadcastReceiver {
         @Override public void onReceive(Context context, Intent intent) {
