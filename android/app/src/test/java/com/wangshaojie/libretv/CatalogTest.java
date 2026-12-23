@@ -50,4 +50,15 @@ public class CatalogTest {
         assertEquals("漫长的季节",Catalog.seriesTitle(episode));
         assertEquals("第 12 集",Catalog.episodeTitle(episode));
     }
+    @Test public void movieAndSeriesCategoryClassification(){
+        Catalog.Item item=new Catalog.Item();
+        item.category="剧情片";item.remarks="高清";assertFalse(Catalog.seriesListing(item));
+        item.category="喜剧片";assertFalse(Catalog.seriesListing(item));
+        item.category="爱情电影";item.remarks="全集";assertFalse(Catalog.seriesListing(item));
+        item.category="国产剧";item.remarks="高清";assertTrue(Catalog.seriesListing(item));
+        item.category="电视剧";assertTrue(Catalog.seriesListing(item));
+        item.category="动画";item.remarks="更新至第 12 集";assertTrue(Catalog.seriesListing(item));
+        item.remarks="作品合集";assertFalse(Catalog.seriesListing(item));
+        item.category="短剧";assertTrue(Catalog.seriesListing(item));
+    }
 }

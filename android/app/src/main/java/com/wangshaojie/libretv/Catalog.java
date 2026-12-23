@@ -98,5 +98,14 @@ public final class Catalog {
         for(Map.Entry<String,List<Item>> route:result.entrySet())if(!ordered.containsKey(route.getKey()))ordered.put(route.getKey(),route.getValue());
         return ordered;
     }
+    /** Apple CMS category labels often contain 剧 even for films, e.g. 剧情片 or 喜剧片. */
+    static boolean seriesListing(Item item){
+        String category=item.category.trim();
+        if(category.contains("电视剧")||category.contains("连续剧")||category.contains("剧集")||category.contains("综艺"))return true;
+        if(category.contains("电影")||category.matches(".*(?:剧情|喜剧|动作|爱情|恐怖|科幻|战争|悬疑|犯罪|惊悚|纪录|冒险)片.*"))return false;
+        if(category.endsWith("剧")&&!category.endsWith("喜剧")&&!category.endsWith("悲剧"))return true;
+        // Only explicit episode markers, not arbitrary text like 合集.
+        return item.remarks.matches("(?s).*(?:[0-9０-９一二三四五六七八九十百]+\\s*集|全集).*");
+    }
     static boolean directRoute(List<Item> episodes){if(episodes.isEmpty())return false;try{String path=new URI(episodes.get(0).url).getPath().toLowerCase(Locale.ROOT);return path.matches(".*\\.(m3u8|mpd|mp4|m4v|mkv|webm|ts|flv|mov|avi|mp3|aac)$");}catch(Exception e){return false;}}
 }

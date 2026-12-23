@@ -43,7 +43,7 @@ final class Discover {
                 // Preserve duplicate titles from different sources until filtering
                 // against the latest graph. Otherwise a disabled A can hide enabled B.
                 Set<String> localSeen=new HashSet<>();int count=0;
-                for(Catalog.Item item:list){boolean tv=item.category.contains("剧")||item.remarks.contains("集");if(type.equals("tv")!=tv)continue;if(localSeen.add(Catalog.titleKey(item.title))){fallback.add(item);if(++count>=16)break;}}
+                for(Catalog.Item item:list){boolean tv=Catalog.seriesListing(item);if(type.equals("tv")!=tv)continue;if(localSeen.add(Catalog.titleKey(item.title))){fallback.add(item);if(++count>=16)break;}}
             }catch(Exception e){if(Thread.currentThread().isInterrupted())throw e;}
         }
         List<Catalog.Item> result=finish(store,type,tag,offset,signature,mode,fallback,true);
