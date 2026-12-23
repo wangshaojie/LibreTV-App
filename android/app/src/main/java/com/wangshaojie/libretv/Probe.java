@@ -73,6 +73,8 @@ final class Probe {
             finally{deadline.remove();result.millis=(System.nanoTime()-started)/1000000;}
             return result;
         }
+        // Reuse the Activity's CMS URL builder without propagating its Media3 opt-in.
+        @androidx.annotation.OptIn(markerClass=androidx.media3.common.util.UnstableApi.class)
         private void checkSource(Catalog.Item item,Result r)throws Exception{
             r.endpoint="fail";
             String base=r.url;
