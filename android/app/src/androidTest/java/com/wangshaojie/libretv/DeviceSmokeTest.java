@@ -21,9 +21,47 @@ import java.util.*;
 public class DeviceSmokeTest {
     @Rule public ActivityTestRule<MainActivity> main=new ActivityTestRule<>(MainActivity.class);
     @Test public void launchesWithSourcesAndRemoteFocusableNavigation(){
-        Instrumentation i=InstrumentationRegistry.getInstrumentation();Activity a=main.getActivity();assertTrue(new Store(a).array("sources").length()>0);
-        i.runOnMainSync(()->{ArrayList<View> found=new ArrayList<>();a.getWindow().getDecorView().findViewsWithText(found,"源管理",View.FIND_VIEWS_WITH_TEXT);assertFalse(found.isEmpty());assertTrue(found.get(0).isFocusable());assertTrue(found.get(0).requestFocus());});
-        i.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);i.waitForIdleSync();assertNotNull(a.getCurrentFocus());
+        Instrumentation i=InstrumentationRegistry.getInstrumentation();
+        Activity a=main.getActivity();
+        assertTrue("Preset sources missing",new Store(a).array("sources").length()>0);
+        i.setInTouchMode(false);
+        i.runOnMainSync(()->{
+            ArrayList<View> found=new ArrayList<>();
+            a.getWindow().getDecorView().findViewsWithText(found,"我的",View.FIND_VIEWS_WITH_TEXT);
+            Button mine=null;
+            for(View v:found)if(v instanceof Button&&"我的".contentEquals(((Button)v).getText())){mine=(Button)v;break;}
+            assertNotNull("My-page primary navigation missing",mine);
+            assertTrue("My-page navigation must accept focus",mine.requestFocus());
+        });
+        i.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+        i.waitForIdleSync();
+        i.runOnMainSync(()->{
+            View label=exactText(a.getWindow().getDecorView(),"源管理");
+            View card=null;
+            for(View parent=label;parent!=null;parent=parent.getParent() instanceof View?(View)parent.getParent():null){
+                if(parent.isClickable()&&parent.isFocusable()){card=parent;break;}
+            }
+            assertNotNull("Source management card must be reachable from My and focusable",card);
+            assertTrue("Source management card must accept remote focus",card.requestFocus());
+            assertTrue("Source management card must hold remote focus",card.hasFocus());
+        });
+        i.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER);
+        i.waitForIdleSync();
+        i.runOnMainSync(()->{
+            assertNotNull("Remote enter must open the source-management screen",exactText(a.getWindow().getDecorView(),"全部测活"));
+            assertNotNull("Opened screen must retain a focus target",a.getCurrentFocus());
+        });
+        i.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT);
+        i.waitForIdleSync();
+        assertNotNull("Directional navigation must retain focus",a.getCurrentFocus());
+    }
+    private View exactText(View view,String text){
+        if(view instanceof TextView&&view.isShown()&&text.contentEquals(((TextView)view).getText()))return view;
+        if(view instanceof ViewGroup)for(int n=0;n<((ViewGroup)view).getChildCount();n++){
+            View found=exactText(((ViewGroup)view).getChildAt(n),text);
+            if(found!=null)return found;
+        }
+        return null;
     }
     @Test public void declaresTvLauncherAndOptionalTouchscreen()throws Exception{
         Context c=main.getActivity();Intent tv=new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER).setPackage(c.getPackageName());assertFalse(c.getPackageManager().queryIntentActivities(tv,0).isEmpty());
