@@ -4,11 +4,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
-import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -22,13 +18,19 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.Semaphore;
+import java.security.SecureRandom;
+import java.security.MessageDigest;
+import java.nio.charset.StandardCharsets;
 
 /**
  * 局域网配置服务。
  *
  * 遥控器上改一个源地址要按几十下方向键，这是整个应用最难用的地方。
  * 所以「我的」页右上角常挂一张二维码，手机或电脑用浏览器打开
- * http://电视IP:8899 就能改全部配置；离开「我的」页立刻关闭监听，平时不占端口。
+ * 仅在用户主动开启后，用带临时口令的二维码配对；离开「我的」页立刻关闭监听，平时不占端口。
  * 网页和电视上同一套层级：一级列表进去是二级页，需要表单的地方弹窗。
  *
  * 只依赖 java.net 和 org.json，不引入任何第三方库（Android 没有 com.sun.net.httpserver）。
@@ -41,13 +43,6 @@ final class ConfigServer {
         String apply(JSONObject command);
         /** 数据变了，让界面重建一次。 */
         void onChanged();
-        /**
-         * 收到一个已经落盘的安装包。
-         *
-         * 返回 null 表示已交给系统安装器，否则是要显示给浏览器的错误文案。
-         * 用 default 实现，是为了让只测协议的测试替身不用跟着实现这个方法。
-         */
-        default String installPackage(File apk) { return "这一版还不支持在线上传安装包"; }
         /**
          * 手机网页上提交了一个搜索词。
          *
@@ -68,40 +63,36 @@ final class ConfigServer {
 
     private static final int FIRST_PORT = 8899;
     private static final int MAX_BODY = 256 * 1024;
-    /** 安装包单独放宽：动辄几十 MB，但也不能让一个请求把电视的内存/磁盘写满。 */
-    private static final long MAX_PACKAGE = 200L * 1024 * 1024;
-
+    private static final long SESSION_NANOS = 10L * 60 * 1000000000L;
+    private static final SecureRandom RANDOM = new SecureRandom();
     private final Host host;
     private final String token;
-    /** 上传的安装包落盘位置；为 null 表示这一版不支持在线更新（不会注册 /api/upload）。 */
-    private final File updateDir;
+    private final boolean configuration;
+    private final long createdAt = System.nanoTime();
+    private final Semaphore requestSlots = new Semaphore(8);
+    private final Set<Socket> connections = Collections.synchronizedSet(new HashSet<Socket>());
     private ServerSocket socket;
     private Thread acceptor;
     private volatile boolean running;
     private int port;
 
-    ConfigServer(Host host) {
-        this(host, null, null);
-    }
-
-    /**
-     * token 由调用方给定时可以跨实例复用 —— 页面在 onPause 里关服务、回来再开，
-     * 浏览器上那个已经打开的控制台不能因此变成「页面已过期」。
-     */
-    ConfigServer(Host host, String token) {
-        this(host, token, null);
-    }
-
-    ConfigServer(Host host, String token, File updateDir) {
+    ConfigServer(Host host, boolean configuration) {
         this.host = host;
-        this.updateDir = updateDir;
-        // 随机口令：防止同网段的其它网页偷偷往这个服务提交表单（浏览器跨域 POST 也带不上这个头）
-        this.token = token != null && !token.isEmpty()
-                ? token
-                : Long.toHexString(System.nanoTime()) + Integer.toHexString((int) (Math.random() * 0xFFFFFF));
+        this.configuration = configuration;
+        byte[] secret = new byte[24];
+        RANDOM.nextBytes(secret);
+        StringBuilder hex = new StringBuilder();
+        for (byte b : secret) hex.append(String.format(java.util.Locale.US, "%02x", b & 255));
+        token = hex.toString();
     }
 
-    String token() { return token; }
+    boolean active() { return running && System.nanoTime() - createdAt < SESSION_NANOS; }
+    boolean configuration() { return configuration; }
+    private boolean authorized(String supplied) {
+        return active() && supplied != null && MessageDigest.isEqual(token.getBytes(StandardCharsets.US_ASCII),
+                supplied.getBytes(StandardCharsets.US_ASCII));
+    }
+    String pairingAddress() { return address() + (configuration ? "/" : "/type") + "?t=" + token; }
 
     int port() { return port; }
     boolean running() { return running; }
@@ -153,6 +144,9 @@ final class ConfigServer {
             try { socket.close(); } catch (IOException ignored) { }
             socket = null;
         }
+        synchronized (connections) {
+            for (Socket client : connections) try { client.close(); } catch (IOException ignored) { }
+        }
         Thread waiting = acceptor;
         acceptor = null;
         if (waiting != null) {
@@ -169,13 +163,22 @@ final class ConfigServer {
                 if (!running || server.isClosed()) return;
                 continue;
             }
+            if (!active() || !requestSlots.tryAcquire()) {
+                try { client.close(); } catch (IOException ignored) { }
+                continue;
+            }
             final Socket connection = client;
+            connections.add(connection);
             try {
-                Thread worker = new Thread(() -> handle(connection), "config-request");
+                Thread worker = new Thread(() -> {
+                    try { handle(connection); }
+                    finally { connections.remove(connection); requestSlots.release(); }
+                }, "config-request");
                 worker.setDaemon(true);
                 worker.start();
             } catch (Throwable e) {
                 // 线程起不来（极端内存压力）只影响这一个请求，不能让监听线程死掉
+                connections.remove(connection); requestSlots.release();
                 try { connection.close(); } catch (IOException ignored) { }
             }
         }
@@ -194,13 +197,16 @@ final class ConfigServer {
             int length = 0;
             String headerToken = null;
             String line;
+            int headers = 0;
             while ((line = readLine(in)) != null && !line.isEmpty()) {
+                if (++headers > 64) throw new IOException("请求头过多");
                 int colon = line.indexOf(':');
                 if (colon <= 0) continue;
                 String name = line.substring(0, colon).trim().toLowerCase();
                 String value = line.substring(colon + 1).trim();
                 if (name.equals("content-length")) {
-                    try { length = Integer.parseInt(value); } catch (NumberFormatException ignored) { }
+                    try { length = Integer.parseInt(value); }
+                    catch (NumberFormatException e) { respondJson(client, 400, error("请求长度无效")); return; }
                 } else if (name.equals("x-config-token")) {
                     headerToken = value;
                 }
@@ -210,30 +216,31 @@ final class ConfigServer {
             int cut = path.indexOf('?');
             if (cut >= 0) path = path.substring(0, cut);
 
-            // 上传安装包必须边收边写：几十 MB 读进内存会直接 OOM，
-            // 而且 MAX_BODY 那 256 KB 的限制对 APK 也不适用。
-            if (path.equals("/api/upload")) {
-                upload(client, in, method, length, headerToken);
-                return;
+            // 首次打开页面需要二维码中的随机配对口令；搜索会话不能读取或修改配置。
+            boolean pageRequest = "/".equals(path) || "/index.html".equals(path) || "/type".equals(path);
+            if ("/favicon.ico".equals(path)) { respond(client, 204, "text/plain", new byte[0]); return; }
+            if (!configuration && !"/type".equals(path) && !"/api/type".equals(path)) {
+                respondJson(client, 403, error("当前会话仅允许手机输入")); return;
             }
-
+            if (!authorized(pageRequest && "GET".equals(method) ? param(target, "t") : headerToken)) {
+                respondJson(client, 403, error("配对已过期，请重新扫描电视上的二维码")); return;
+            }
+            if (length < 0 || length > MAX_BODY) { respondJson(client, 413, error("请求体过大")); return; }
             if (length > 0) {
                 if (length > MAX_BODY) {
                     respond(client, 413, "text/plain; charset=utf-8", utf8("请求体过大"));
                     return;
                 }
                 body = readBody(in, length);
+                if (body.length != length) { respondJson(client, 400, error("请求体不完整")); return; }
             }
 
-            if (path.equals("/") || path.equals("/index.html")) {
+            if (!active()) { respondJson(client, 403, error("配对已过期")); return; }
+            if ((path.equals("/") || path.equals("/index.html")) && method.equals("GET")) {
                 respond(client, 200, "text/html; charset=utf-8", utf8(page()));
-            } else if (path.equals("/api/state")) {
+            } else if (path.equals("/api/state") && method.equals("GET")) {
                 respond(client, 200, "application/json; charset=utf-8", utf8(state()));
             } else if (path.equals("/api/apply") && method.equals("POST")) {
-                if (headerToken == null || !headerToken.equals(token)) {
-                    respondJson(client, 403, error("页面已过期，请刷新网页再操作"));
-                    return;
-                }
                 JSONObject command;
                 try {
                     command = new JSONObject(new String(body, "UTF-8"));
@@ -248,19 +255,9 @@ final class ConfigServer {
                 } else {
                     respondJson(client, 400, error(failure));
                 }
-            } else if (path.equals("/api/export")) {
-                // 浏览器里点「下载配置文件」：口令走查询串 —— 下载链接没法带自定义头
-                String given = param(target, "t");
-                if (given == null || !given.equals(token)) {
-                    respondJson(client, 403, error("页面已过期，请刷新网页再导出"));
-                    return;
-                }
+             } else if (path.equals("/api/export") && method.equals("GET")) {
                 respond(client, 200, "application/json; charset=utf-8", utf8(host.exportJson()));
             } else if (path.equals("/api/import") && method.equals("POST")) {
-                if (headerToken == null || !headerToken.equals(token)) {
-                    respondJson(client, 403, error("页面已过期，请刷新网页再导入"));
-                    return;
-                }
                 String failure = host.importJson(new String(body, "UTF-8"));
                 if (failure == null) {
                     host.onChanged();
@@ -268,13 +265,9 @@ final class ConfigServer {
                 } else {
                     respondJson(client, 400, error(failure));
                 }
-            } else if (path.equals("/type")) {
+            } else if (path.equals("/type") && method.equals("GET")) {
                 respond(client, 200, "text/html; charset=utf-8", utf8(typePage()));
             } else if (path.equals("/api/type") && method.equals("POST")) {
-                if (headerToken == null || !headerToken.equals(token)) {
-                    respondJson(client, 403, error("页面已过期，请刷新网页再输入"));
-                    return;
-                }
                 String text;
                 try {
                     text = new JSONObject(new String(body, "UTF-8")).optString("q", "");
@@ -301,104 +294,6 @@ final class ConfigServer {
             // 而一个坏请求（半截报文、超大头）绝不值得把用户正在看的界面一起带走。
         } finally {
             try { client.close(); } catch (IOException ignored) { }
-        }
-    }
-
-    /**
-     * 接收上传的安装包。
-     *
-     * 从 socket 直接读到磁盘，中途不攒内存；先写 .part，收满且校验通过才改名，
-     * 这样半截文件不会被当成安装包递出去。
-     */
-    private void upload(Socket client, InputStream in, String method, int length, String headerToken) throws IOException {
-        if (!method.equals("POST")) {
-            respond(client, 404, "text/plain; charset=utf-8", utf8("找不到页面"));
-            return;
-        }
-        if (headerToken == null || !headerToken.equals(token)) {
-            respondJson(client, 403, error("页面已过期，请刷新网页再操作"));
-            return;
-        }
-        if (updateDir == null) {
-            respondJson(client, 501, error("这一版还不支持在线上传安装包，请用 U 盘或 adb 安装"));
-            return;
-        }
-        if (length <= 0) {
-            respondJson(client, 400, error("没有收到文件内容"));
-            return;
-        }
-        if (length > MAX_PACKAGE) {
-            respondJson(client, 413, error("安装包超过 200 MB，请换用别的安装方式"));
-            return;
-        }
-        if (!updateDir.isDirectory() && !updateDir.mkdirs()) {
-            respondJson(client, 500, error("电视上无法创建缓存目录"));
-            return;
-        }
-
-        File part = new File(updateDir, "update.apk.part");
-        File saved = new File(updateDir, "update.apk");
-        long received = 0;
-        byte[] buffer = new byte[64 * 1024];
-        OutputStream out = new BufferedOutputStream(new FileOutputStream(part));
-        try {
-            while (received < length) {
-                int want = (int) Math.min(buffer.length, length - received);
-                int n = in.read(buffer, 0, want);
-                if (n < 0) break;
-                out.write(buffer, 0, n);
-                received += n;
-            }
-            out.flush();
-        } finally {
-            try { out.close(); } catch (IOException ignored) { }
-        }
-
-        if (received < length) {
-            try { part.delete(); } catch (Throwable ignored) { }
-            respondJson(client, 400, error("上传中断，只收到 " + (received / 1048576) + " MB，请重试"));
-            return;
-        }
-        // APK 本质是 ZIP，头两个字节必须是 PK。拦掉误传的图片、视频。
-        if (!looksLikeZip(part)) {
-            try { part.delete(); } catch (Throwable ignored) { }
-            respondJson(client, 400, error("这不是有效的 APK 文件"));
-            return;
-        }
-        if (saved.exists() && !saved.delete()) {
-            try { part.delete(); } catch (Throwable ignored) { }
-            respondJson(client, 500, error("旧的安装包删不掉，请重启一次应用再试"));
-            return;
-        }
-        if (!part.renameTo(saved)) {
-            try { part.delete(); } catch (Throwable ignored) { }
-            respondJson(client, 500, error("保存安装包失败，可能是存储空间不足"));
-            return;
-        }
-
-        String failure = host.installPackage(saved);
-        if (failure == null) {
-            String ok;
-            try {
-                ok = new JSONObject().put("ok", true).put("size", received).toString();
-            } catch (Exception e) {
-                ok = "{\"ok\":true}";
-            }
-            respondJson(client, 200, ok);
-        } else {
-            respondJson(client, 400, error(failure));
-        }
-    }
-
-    private static boolean looksLikeZip(File file) {
-        InputStream in = null;
-        try {
-            in = new FileInputStream(file);
-            return in.read() == 'P' && in.read() == 'K';
-        } catch (IOException e) {
-            return false;
-        } finally {
-            if (in != null) try { in.close(); } catch (IOException ignored) { }
         }
     }
 
@@ -510,6 +405,10 @@ final class ConfigServer {
         head.append("Content-Type: ").append(type).append("\r\n");
         head.append("Content-Length: ").append(body.length).append("\r\n");
         head.append("Cache-Control: no-store\r\n");
+        head.append("Referrer-Policy: no-referrer\r\n");
+        head.append("X-Content-Type-Options: nosniff\r\n");
+        head.append("X-Frame-Options: DENY\r\n");
+        head.append("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'\r\n");
         head.append("Connection: close\r\n\r\n");
         OutputStream out = client.getOutputStream();
         out.write(utf8(head.toString()));
@@ -624,7 +523,7 @@ final class ConfigServer {
             + "function $(id){return document.getElementById(id);}\n"
             + "function esc(s){return String(s==null?\"\":s).replace(/[&<>\"']/g,function(c){return{\"&\":\"&amp;\",\"<\":\"&lt;\",\">\":\"&gt;\",'\"':\"&quot;\",\"'\":\"&#39;\"}[c];});}\n"
             + "function toast(t){var el=$(\"toast\");el.textContent=t;el.className=\"on\";clearTimeout(el._t);el._t=setTimeout(function(){el.className=\"\";},1900);}\n"
-            + "function keyOf(type,url){return (type===\"live\"?\"live\":\"vod\")+\":\"+String(url||\"\").replace(/\\/+$/,\"\");}\n"
+            + "function keyOf(type,url){return (type===\"live\"?\"live\":\"vod\")+\":\"+(type===\"live\"?String(url||\"\"):String(url||\"\").replace(/\\/+$/,\"\"));}\n"
             + "function hoursLabel(n){n=+n||0;return n<=0?\"仅手动更新\":\"每 \"+n+\" 小时\";}\n"
             + "function when(ts){if(!ts)return\"还没有更新过\";var d=new Date(ts),p=function(x){return(x<10?\"0\":\"\")+x;};return d.getFullYear()+\"-\"+p(d.getMonth()+1)+\"-\"+p(d.getDate())+\" \"+p(d.getHours())+\":\"+p(d.getMinutes());}\n"
             + "function apply(cmd){\n"
@@ -634,8 +533,8 @@ final class ConfigServer {
             + "   .catch(function(){toast(\"网络中断，重试一次\");return false;});\n"
             + "}\n"
             + "function load(){\n"
-            + "  return fetch(\"/api/state\",{cache:\"no-store\"}).then(function(r){return r.json();}).then(function(j){\n"
-            + "    var data=(j&&j.data)||{},sig=JSON.stringify(data);\n"
+            + "  return fetch(\"/api/state\",{cache:\"no-store\",headers:{\"X-Config-Token\":TOKEN}}).then(function(r){return r.json();}).then(function(j){\n"
+            + "    if(!j.ok){toast(j.error||\"配对已过期，请重新扫码\");return false;}var data=(j&&j.data)||{},sig=JSON.stringify(data);\n"
             + "    D=data;if(sig!==lastSig){lastSig=sig;render();}return true;\n"
             + "  }).catch(function(){toast(\"读取失败，请刷新页面\");return false;});\n"
             + "}\n"
@@ -653,7 +552,6 @@ final class ConfigServer {
             + "  if(path===\"cats\")return viewCats();\n"
             + "  if(path===\"discover\")return viewDiscover();\n"
             + "  if(path===\"transfer\")return viewTransfer();\n"
-            + "  if(path===\"update\")return viewUpdate();\n"
             + "  if(path===\"privacy\")return viewPrivacy();\n"
             + "  if(path===\"about\")return viewAbout();\n"
             + "  return viewHome();\n"
@@ -669,7 +567,6 @@ final class ConfigServer {
             + "  html+=menu(\"首页片单来源\",(D.discover===\"cms\"?\"只使用已启用的片源\":\"豆瓣热门，失败时用已启用的片源\"),\"#/discover\");\n"
             + "  html+=menu(\"首页推荐栏目\",(cats.length+\" 个栏目：\"+names).slice(0,64),\"#/cats\");\n"
             + "  html+=menu(\"配置导入 / 导出\",\"备份片源、订阅与偏好（不含收藏和观看记录）\",\"#/transfer\");\n"
-            + "  html+=menu(\"安装包更新\",\"从手机上传 APK，电视上立即弹出安装\",\"#/update\");\n"
             + "  html+=menu(\"隐私与许可\",\"本地数据、权限说明与开源信息\",\"#/privacy\");\n"
             + "  html+=menu(\"关于 静观 TV\",\"版本 \"+(D.version||\"\")+\" · 本机配置页\",\"#/about\");\n"
             + "  $(\"main\").innerHTML=html;\n"
@@ -830,10 +727,10 @@ final class ConfigServer {
             + "  head(\"配置导入 / 导出\",\"整包带走片源、订阅、栏目和偏好；收藏与观看记录不包含在内\",true);\n"
             + "  var html='<div class=\"card\"><div class=\"row\"><button class=\"primary\" id=\"down\">下载配置文件</button><button id=\"uploadPick\">上传配置文件</button></div>'\n"
             + "   +'<input type=\"file\" id=\"uploadFile\" accept=\"application/json,.json\" hidden>'\n"
-            + "   +'<p class=\"note\">导出的是本机全部配置项，换机或重装后在这里上传同一个文件就能恢复。收藏、观看记录、续播进度的数据不会被导出，也不会被覆盖。</p><div class=\"note\" id=\"trnote\"></div></div>';\n"
+            + "   +'<p class=\"note\">导出的是片源、订阅与推荐偏好，换机或重装后在这里上传新版配置备份就能恢复。收藏、观看记录、续播进度的数据不会被导出，也不会被覆盖。</p><div class=\"note\" id=\"trnote\"></div></div>';\n"
             + "  $(\"main\").innerHTML=html;\n"
             + "  $(\"down\").onclick=function(){\n"
-            + "    fetch(\"/api/export?t=\"+encodeURIComponent(TOKEN)).then(function(r){\n"
+            + "    fetch(\"/api/export\",{headers:{\"X-Config-Token\":TOKEN}}).then(function(r){\n"
             + "      if(!r.ok)throw new Error(\"HTTP \"+r.status);return r.blob();\n"
             + "    }).then(function(blob){\n"
             + "      var a=document.createElement(\"a\"),url=URL.createObjectURL(blob);\n"
@@ -856,31 +753,6 @@ final class ConfigServer {
             + "    reader.readAsText(f);\n"
             + "  };\n"
             + "}\n"
-            + "function viewUpdate(){\n"
-            + "  head(\"安装包更新\",\"上传 APK 后电视上会立刻弹出系统安装界面\",true);\n"
-            + "  var html='<div class=\"card\"><label class=\"f\">选择安装包<input type=\"file\" id=\"uploadApk\" accept=\".apk,application/vnd.android.package-archive\"></label>'\n"
-            + "   +'<div class=\"row\"><button class=\"primary\" id=\"uploadGo\">上传并安装</button></div>'\n"
-            + "   +'<progress id=\"uploadProg\" value=\"0\" max=\"100\" hidden></progress><p class=\"note\" id=\"uploadNote\">电视当前版本 '+(D.version||\"\")+'。上传时别锁屏、别切走这个页面。</p></div>';\n"
-            + "  $(\"main\").innerHTML=html;\n"
-            + "  $(\"uploadGo\").onclick=function(){\n"
-            + "    var f=$(\"uploadApk\").files[0];\n"
-            + "    if(!f){toast(\"先选一个 .apk 文件\");return;}\n"
-            + "    var xhr=new XMLHttpRequest();\n"
-            + "    $(\"uploadProg\").hidden=false;$(\"uploadProg\").value=0;$(\"uploadGo\").disabled=true;\n"
-            + "    $(\"uploadNote\").textContent=\"正在上传 \"+Math.max(1,Math.round(f.size/1048576))+\" MB…\";\n"
-            + "    xhr.upload.onprogress=function(e){if(e.lengthComputable)$(\"uploadProg\").value=Math.round(e.loaded/e.total*100);};\n"
-            + "    xhr.onload=function(){\n"
-            + "      $(\"uploadGo\").disabled=false;\n"
-            + "      var j={};try{j=JSON.parse(xhr.responseText);}catch(err){}\n"
-            + "      $(\"uploadNote\").textContent=j.ok?\"上传完成，电视上应该已经弹出安装界面\":(j.error||(\"上传失败（HTTP \"+xhr.status+\"）\"));\n"
-            + "    };\n"
-            + "    xhr.onerror=function(){$(\"uploadGo\").disabled=false;$(\"uploadNote\").textContent=\"网络中断，重试一次\";};\n"
-            + "    xhr.open(\"POST\",\"/api/upload\");\n"
-            + "    xhr.setRequestHeader(\"X-Config-Token\",TOKEN);\n"
-            + "    xhr.setRequestHeader(\"Content-Type\",\"application/octet-stream\");\n"
-            + "    xhr.send(f);\n"
-            + "  };\n"
-            + "}\n"
             + "function viewPrivacy(){\n"
             + "  head(\"隐私与许可\",\"数据都在这台电视上\",true);\n"
             + "  $(\"main\").innerHTML='<div class=\"card\"><p class=\"note\">源配置、收藏、观看记录和搜索历史保存在设备本地。应用不设账号，不收集遥测，也没有内置广告。搜索、推荐、封面和播放请求会直接发送到你配置的源及推荐服务。</p>'\n"
@@ -890,7 +762,7 @@ final class ConfigServer {
             + "function viewAbout(){\n"
             + "  head(\"关于 静观 TV\",\"发现你的下一部好片\",true);\n"
             + "  $(\"main\").innerHTML='<div class=\"card\"><p class=\"note\">版本 '+(D.version||\"\")+' · 配置页地址 '+esc(ADDRESS)+'</p>'\n"
-            + "   +'<p class=\"note\">遥控器改配置要点太多下方向键，所以这台电视上挂了一张常驻二维码：手机扫一下就能改片源、订阅、栏目和片单来源，改完电视上立刻生效。</p></div>';\n"
+            + "   +'<p class=\"note\">遥控器改配置要点太多下方向键，所以这台电视上挂了一张临时二维码（仅信任的局域网，10 分钟失效）：手机扫一下就能改片源、订阅、栏目和片单来源，改完电视上立刻生效。</p></div>';\n"
             + "}\n"
             + "function dialog(title,body,buttons){\n"
             + "  var html='<h2>'+esc(title)+'</h2>'+body+'<div class=\"dactions\">';\n"

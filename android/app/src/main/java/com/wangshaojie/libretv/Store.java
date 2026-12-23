@@ -39,6 +39,26 @@ public final class Store {
     public void put(String name,JSONArray data){prefs.edit().putString(name,data.toString()).apply();}
     public JSONObject object(String name){try{return new JSONObject(prefs.getString(name,"{}"));}catch(Exception e){return new JSONObject();}}
     public void putObject(String name,JSONObject data){prefs.edit().putString(name,data.toString()).apply();}
+    /** Apply a validated configuration as a single preference transaction; never touch viewing data. */
+    void replaceConfig(JSONArray sources,JSONArray subscriptions,JSONObject preferences){
+        synchronized(Subscriptions.LOCK){
+            prefs.edit().putString("sources",sources.toString()).putString(Subscriptions.KEY,subscriptions.toString())
+                .putString("preferences",preferences.toString()).remove(Subscriptions.SYNCED).apply();
+        }
+    }
+    /** Separate explicitly-confirmed viewing-data restoration path. */
+    void restoreViewingData(JSONArray favorites,JSONArray history,JSONObject positions){
+        SharedPreferences.Editor editor=prefs.edit();
+        if(favorites!=null)editor.putString("favorites",favorites.toString());
+        if(history!=null)editor.putString("history",history.toString());
+        if(positions!=null){
+            for(String key:prefs.getAll().keySet())if(key.startsWith("position:"))editor.remove(key);
+            for(Iterator<String> keys=positions.keys();keys.hasNext();){
+                String url=keys.next();if(Catalog.httpUrl(url,null)!=null)editor.putLong("position:"+url,Math.max(0,positions.optLong(url)));
+            }
+        }
+        editor.apply();
+    }
     public void remove(String name){prefs.edit().remove(name).apply();}
     public void cache(String key,List<Catalog.Item> items){JSONArray a=new JSONArray();for(Catalog.Item i:items)a.put(i.json());try{putObject(key,new JSONObject().put("time",System.currentTimeMillis()).put("items",a));}catch(Exception ignored){}}
     public List<Catalog.Item> cached(String key){List<Catalog.Item> out=new ArrayList<>();JSONArray a=object(key).optJSONArray("items");if(a!=null)for(int n=0;n<a.length();n++)if(a.optJSONObject(n)!=null)out.add(Catalog.Item.from(a.optJSONObject(n)));return out;}

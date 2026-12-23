@@ -44,16 +44,18 @@ public final class ShareResolver {
     public static final class Result {
         public final String url;
         public final String error;
-        private Result(String url,String error){this.url=url;this.error=error;}
+        public final String referer,userAgent;
+        private Result(String url,String error,String referer){this.url=url;this.error=error;this.referer=referer;this.userAgent=UA;}
         public boolean ok(){return url!=null&&!url.isEmpty();}
     }
-    static Result ok(String url){return new Result(url,null);}
-    static Result fail(String error){return new Result(null,error);}
+    static Result ok(String url){return ok(url,origin(url));}
+    static Result ok(String url,String referer){return new Result(url,null,referer);}
+    static Result fail(String error){return new Result(null,error,null);}
 
     /** 是否已是可直连的媒体地址（有明确扩展名）。 */
     public static boolean isMedia(String url){
         if(url==null)return false;
-        String path=url.toLowerCase(Locale.ROOT).split("\\?")[0];
+        String path=url.toLowerCase(Locale.ROOT).split("[?#]")[0];
         return path.matches(".*\\.(m3u8|mpd|mp4|m4v|mkv|webm|ts|flv|mov|avi|mp3|aac)$");
     }
     /** 是否需要当作网页去解析：HTTP(S) 且不带媒体扩展名。 */
@@ -71,20 +73,24 @@ public final class ShareResolver {
      */
     public static Result resolve(String page){
         if(!maybePage(page))return ok(page);
+        final long deadline=System.nanoTime()+25L*1000000000L;
         String body;String finalUrl=page;
         try{
-            Fetched fetched=fetch(page);
+            Fetched fetched=fetch(page,deadline);
             body=fetched.body;finalUrl=fetched.url;
         }catch(Exception e){return fail("页面打不开："+brief(e));}
 
         // 少数分享地址会直接 302 到播放列表本身
-        if(body!=null&&body.trim().startsWith("#EXTM3U"))return ok(finalUrl);
+        if(body!=null&&body.replace("\uFEFF","").trim().startsWith("#EXTM3U"))return ok(finalUrl,origin(finalUrl));
         if(body==null||body.isEmpty())return fail("页面没有内容");
 
         List<String> candidates=candidates(body,finalUrl);
         if(candidates.isEmpty())return fail("页面里没有找到 m3u8 地址");
         String referer=origin(finalUrl);
-        for(String candidate:candidates)if(playable(candidate,referer))return ok(candidate);
+        for(String candidate:candidates){
+            if(Thread.currentThread().isInterrupted()||System.nanoTime()>=deadline)return fail("解析已取消或超时");
+            if(playable(candidate,referer,deadline))return ok(candidate,referer);
+        }
         return fail("页面里的 "+candidates.size()+" 个候选地址都拉不到（可能已失效或需要登录）");
     }
 
@@ -96,17 +102,21 @@ public final class ShareResolver {
      */
     static List<String> candidates(String body,String pageUrl){
         // 有的站点把地址写成 \/ 转义形式（JSON 里常见），先还原
-        String text=body.replace("\\/","/");
+        String text=body.replace("\\/","/").replace("&amp;","&");
         LinkedHashSet<String> out=new LinkedHashSet<>();
         for(Matcher m=P_ABSOLUTE.matcher(text);m.find();)add(out,m.group());
-        for(Matcher m=P_PROTOCOL.matcher(text);m.find();)add(out,"https:"+m.group(1));
+        for(Matcher m=P_PROTOCOL.matcher(text);m.find();)add(out,absolute(pageUrl,m.group(1)));
         for(Matcher m=P_ASSIGN.matcher(text);m.find();)add(out,absolute(pageUrl,m.group(1)));
         for(Matcher m=P_JSON.matcher(text);m.find();){
             String value=m.group(1);
             if(value.contains(".m3u8"))add(out,absolute(pageUrl,value));
         }
         for(Matcher m=P_PATH.matcher(text);m.find();)add(out,absolute(pageUrl,m.group(1)));
-        add(out,pageUrl.replaceAll("/+$","")+"/index.m3u8");
+        try{
+            URI page=new URI(pageUrl);
+            URI fallback=new URI(page.getScheme(),page.getAuthority(),page.getPath().replaceAll("/+$","")+"/index.m3u8",page.getQuery(),null);
+            add(out,fallback.toString());
+        }catch(Exception ignored){}
         List<String> list=new ArrayList<>(out);
         return list.size()>MAX_CANDIDATES?list.subList(0,MAX_CANDIDATES):list;
     }
@@ -123,7 +133,7 @@ public final class ShareResolver {
         String raw=value.trim();
         if(raw.isEmpty())return null;
         if(raw.matches("(?i)^https?://.*"))return raw;
-        if(raw.startsWith("//"))return "https:"+raw;
+        if(raw.startsWith("//")){try{return new URI(base).getScheme()+":"+raw;}catch(Exception e){return null;}}
         try{return new URI(base).resolve(raw).toString();}catch(Exception e){return null;}
     }
     /** 页面的协议 + 主机，用作 Referer（这些源站用 Referer 区分站内跳转）。 */
@@ -138,10 +148,11 @@ public final class ShareResolver {
     }
 
     /** 取回页面正文（跟随最多 5 次跳转）。 */
-    private static Fetched fetch(String address)throws IOException{
+    private static Fetched fetch(String address,long deadline)throws IOException{
         String current=address;
         for(int hop=0;hop<5;hop++){
-            HttpURLConnection c=open(current);
+            if(Thread.currentThread().isInterrupted()||System.nanoTime()>=deadline)throw new InterruptedIOException("已取消或超时");
+            HttpURLConnection c=open(current,deadline);
             try{
                 int code=c.getResponseCode();
                 if(code>=300&&code<400){
@@ -151,7 +162,7 @@ public final class ShareResolver {
                 }
                 if(code<200||code>=300)throw new IOException("HTTP "+code);
                 Charset charset=charsetOf(c.getContentType());
-                String body=read(c.getInputStream(),charset);
+                String body=read(c.getInputStream(),charset,deadline);
                 return new Fetched(current,body);
             }finally{c.disconnect();}
         }
@@ -159,29 +170,30 @@ public final class ShareResolver {
     }
 
     /** 候选地址探活：只取前 1 KB，够判断是不是 #EXTM3U 就行。 */
-    static boolean playable(String url,String referer){
+    static boolean playable(String url,String referer,long deadline){
         if(url==null)return false;
         HttpURLConnection c=null;
         try{
-            c=open(url);
+            c=open(url,deadline);
             c.setInstanceFollowRedirects(true);
             c.setRequestProperty("Referer",referer);
             c.setRequestProperty("Range","bytes=0-1023");
             int code=c.getResponseCode();
             if(code!=200&&code!=206)return false;
             try(InputStream in=c.getInputStream()){
-                byte[] buffer=new byte[1024];int read=in.read(buffer);
+                byte[] buffer=new byte[1024];int read=0,n;while(read<buffer.length&&(n=in.read(buffer,read,buffer.length-read))!=-1){read+=n;if(read>=128||System.nanoTime()>=deadline)break;}
                 if(read<=0)return false;
                 // 播放列表是纯 ASCII 头，用 ISO-8859-1 读不会因为编码问题误判
-                return new String(buffer,0,read,StandardCharsets.ISO_8859_1).contains("#EXTM3U");
+                return new String(buffer,0,read,StandardCharsets.UTF_8).replace("\uFEFF","").trim().startsWith("#EXTM3U");
             }
         }catch(Exception e){return false;}
         finally{if(c!=null)c.disconnect();}
     }
 
-    private static HttpURLConnection open(String address)throws IOException{
+    private static HttpURLConnection open(String address,long deadline)throws IOException{
         HttpURLConnection c=(HttpURLConnection)new URL(address).openConnection();
-        c.setConnectTimeout(8000);c.setReadTimeout(8000);
+        int remaining=(int)Math.min(8000L,Math.max(1L,(deadline-System.nanoTime())/1000000L));
+        c.setConnectTimeout(remaining);c.setReadTimeout(remaining);
         c.setInstanceFollowRedirects(false);
         c.setRequestProperty("User-Agent",UA);
         c.setRequestProperty("Accept","text/html,application/xhtml+xml,*/*");
@@ -200,10 +212,11 @@ public final class ShareResolver {
         }
         return Charset.forName("UTF-8");
     }
-    private static String read(InputStream raw,Charset charset)throws IOException{
+    private static String read(InputStream raw,Charset charset,long deadline)throws IOException{
         try(InputStream in=raw;ByteArrayOutputStream out=new ByteArrayOutputStream()){
             byte[] buffer=new byte[8192];int count;
             while((count=in.read(buffer))!=-1){
+                if(Thread.currentThread().isInterrupted()||System.nanoTime()>=deadline)throw new InterruptedIOException("已取消或超时");
                 if(out.size()+count>MAX_PAGE)break;
                 out.write(buffer,0,count);
             }

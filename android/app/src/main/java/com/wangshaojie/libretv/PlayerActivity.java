@@ -43,7 +43,10 @@ public final class PlayerActivity extends Activity {
     /** 网页分享页的解析线程：一个就够，解析是按集串行发生的。 */
     private ExecutorService resolver;
     /** 正在解析的分享页地址：防止重试 / onStart 把同一个页面解析两遍。 */
-    private String resolvingPage="";
+    private Future<?> resolveTask;
+    private int playbackGeneration;
+    private boolean playbackStarted, triedResolution;
+    private Catalog.Item boundItem;
     private FrameLayout root;private LinearLayout titleBar,panel;private TextView title,status,osd,clock;private SeekBar seek;private Button playButton,prevButton,nextButton;
     // 电视端的两行控制区：上行是进度条，下行是按钮。
     // 焦点要在两行之间搬，API 21 上没有 View.setNextFocusUp/Down（那是 API 26 才有的），
@@ -391,14 +394,14 @@ public final class PlayerActivity extends Activity {
             // 缓冲提示统一由 bufferWatch 轮询驱动（BufferHint）：
             // 这台设备上 onIsLoadingChanged / STATE_BUFFERING 回调都不一定派发，
             // 靠回调等着就永远等不到 —— 详见 BufferHint 的说明。
-            if(state==Player.STATE_READY){connecting=false;locked=false;recoverCount=0;hideErrorActions();endBuffering();if(Ui.tv(PlayerActivity.this))setStatus("");// connecting 期间 scheduleHidePanel 会直接返回（那段时间必须留着控制区），
+            if(boundItem!=null&&state==Player.STATE_READY){connecting=false;locked=false;recoverCount=0;hideErrorActions();endBuffering();if(Ui.tv(PlayerActivity.this))setStatus("");// connecting 期间 scheduleHidePanel 会直接返回（那段时间必须留着控制区），
             // 所以连上之后要补排一次，否则控制区会一直挂在屏幕上不自动隐藏。
-            scheduleHidePanel();}if(state==Player.STATE_ENDED&&index+1<items.size())change(1);}
+            scheduleHidePanel();}if(boundItem!=null&&state==Player.STATE_ENDED&&index+1<items.size())change(1);}
             @Override public void onIsPlayingChanged(boolean playing){syncPlayIcon(playing);}
             @Override public void onPlayerError(PlaybackException e){handleError(e);}});
         video.setPlayer(player);return player;
     }
-    private void releasePlayer(){if(player!=null){player.release();player=null;}}
+    private void releasePlayer(){boundItem=null;if(player!=null){player.release();player=null;}}
     /** 播放 / 暂停图标跟随播放状态切换。 */
     private void syncPlayIcon(boolean playing){
         if(playButton==null)return;
@@ -407,84 +410,86 @@ public final class PlayerActivity extends Activity {
         playButton.setContentDescription(playing?"暂停":"播放");
     }
     private void prepare(){
-        if(items.isEmpty())return;
-        // 切集 / 重连时把长按快进收掉：否则旧的定时器会继续在新的一集上乱跳
-        endHoldSeek();
-        // 播放头位置也归零重来：新的一集从 0 开始，拿上一集末尾的位置去比没有意义
-        lastPosition=-1L;
-        hideErrorActions();Catalog.Item item=items.get(index);title.setText(item.title+" · "+(index+1)+"/"+items.size());
+        if(items.isEmpty()||!playbackStarted)return;
+        invalidateResolution();
+        triedResolution=false;
+        Catalog.Item item=items.get(index);
+        // Preserve the original URI and always try it as media first.
+        prepareMedia(item,item.url,null);
+    }
+    private void invalidateResolution(){
+        playbackGeneration++;
+        if(resolveTask!=null){resolveTask.cancel(true);resolveTask=null;}
+    }
+    private void prepareMedia(Catalog.Item item,String playbackUrl,ShareResolver.Result resolved){
+        if(!playbackStarted||!stillCurrent(item))return;
+        endHoldSeek();lastPosition=-1L;
+        hideErrorActions();title.setText(item.title+" · "+(index+1)+"/"+items.size());
         if(prevButton!=null)prevButton.setContentDescription(item.live?"上一台":"上一集");
         if(nextButton!=null)nextButton.setContentDescription(item.live?"下一台":"下一集");
         setStatus("正在连接…");
-        // 网页分享页（量子 / 非凡 / 光速 / 极速 / 金鹰 / 新浪 …）先解析成真实 m3u8。
-        // 解析要抓 HTML 再逐个候选探活，放在后台线程做，解析完再回到这里走正常流程。
-        if(item.webpage&&!item.live&&ShareResolver.maybePage(item.url)){resolveThenPrepare(item);return;}
-        Map<String,String> headers=new LinkedHashMap<>(item.headers);String ua=headers.remove("User-Agent");
-        DefaultHttpDataSource.Factory http=new DefaultHttpDataSource.Factory().setUserAgent(ua==null?"LibreTV-App/1.0 Android":ua).setAllowCrossProtocolRedirects(true).setConnectTimeoutMs(12000).setReadTimeoutMs(20000).setDefaultRequestProperties(headers);
-        MediaItem.Builder media=new MediaItem.Builder().setUri(item.url);String path=item.url.toLowerCase(Locale.ROOT).split("\\?")[0];if(path.endsWith(".m3u8"))media.setMimeType(MimeTypes.APPLICATION_M3U8);
+        // Do not forward source credentials to a different host selected by a webpage.
+        Map<String,String> headers=new LinkedHashMap<>();
+        if(resolved==null)headers.putAll(item.headers);
+        else{if(resolved.referer!=null)headers.put("Referer",resolved.referer);headers.put("User-Agent",resolved.userAgent);}
+        String ua=headers.remove("User-Agent");
+        DefaultHttpDataSource.Factory http=new DefaultHttpDataSource.Factory().setUserAgent(ua==null?"LibreTV-App/1.0 Android":ua)
+            .setAllowCrossProtocolRedirects(true).setConnectTimeoutMs(12000).setReadTimeoutMs(20000).setDefaultRequestProperties(headers);
+        MediaItem.Builder media=new MediaItem.Builder().setUri(playbackUrl);
+        String path=playbackUrl.toLowerCase(Locale.ROOT).split("\\?")[0];
+        if(resolved!=null||path.endsWith(".m3u8"))media.setMimeType(MimeTypes.APPLICATION_M3U8);
         MediaSource source=new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this,http)).createMediaSource(media.build());
-        ExoPlayer p=ensurePlayer();p.setMediaSource(source);p.prepare();if(!item.live&&resume>0)p.seekTo(resume);p.setPlayWhenReady(autoplay);
+        ExoPlayer p=ensurePlayer();
+        boundItem=item;
+        p.setMediaSource(source);p.prepare();if(!item.live&&resume>0)p.seekTo(resume);p.setPlayWhenReady(autoplay);
         video.setKeepScreenOn(true);store.remember(item,resume);
-        // 焦点交给根容器：面板收起时按键要有落点。
-        // 电视端例外 —— 电视上控制区常驻，焦点应该在进度条上（见 focusTvSeek），
-        // 抢到根容器会让「一进播放页就能快进」这件事失效。
         if(!Ui.tv(this))root.requestFocus();
-        // While the source is still loading the picture is black, so the panel stays up with
-        // the "connecting" hint instead of leaving the viewer in front of an empty screen.
-        // It fades away on its own once playback starts.
         if(!reconnecting){connecting=true;showPanel(false);}
         logFocus("prepare");
     }
-    /**
-     * 解析网页分享页，成功后把这一集的地址换成直链再重新走 prepare。
-     *
-     * 失败时留在播放页并给出「重试」入口，不直接退出：不少源只是临时抽风，
-     * 让用户按一下重试，比退回详情页再点进来快得多。
-     */
     private void resolveThenPrepare(Catalog.Item item){
-        final String page=item.url;
-        if(page==null||page.equals(resolvingPage))return;
-        resolvingPage=page;
-        setStatus("正在解析网页线路…");
-        connecting=true;showPanel(false);
+        triedResolution=true;
+        final int request=++playbackGeneration;
+        final String address=item.url;
+        // Retain the player instance for old TV codec compatibility, but detach its old media.
+        boundItem=null;
+        if(player!=null){player.stop();player.clearMediaItems();}
+        setStatus("正在解析网页线路…");connecting=true;showPanel(false);
         if(resolver==null)resolver=Executors.newSingleThreadExecutor();
         try{
-            resolver.execute(()->{
-                // 解析线程上任何未捕获异常都会让整个应用闪退（Android 上后台线程崩了也照样死进程），
-                // 所以这里连 Error 一起兜住，最坏结果只是「这条线路解析失败」。
+            resolveTask=resolver.submit(()->{
                 ShareResolver.Result parsed;
-                try{parsed=ShareResolver.resolve(page);}
-                catch(Throwable e){parsed=ShareResolver.fail(e.getClass().getSimpleName());}
+                try{parsed=ShareResolver.resolve(address);}
+                catch(Exception e){parsed=ShareResolver.fail(e.getClass().getSimpleName());}
                 final ShareResolver.Result result=parsed;
                 ui.post(()->{
-                    if(isFinishing()||isDestroyed())return;
-                    if(page.equals(resolvingPage))resolvingPage="";
-                    if(result.ok()){
-                        // 换成直链后清掉标记：本次会话里再切回这一集就不会重复解析
-                        item.url=result.url;item.webpage=false;
-                        // 解析是异步的，回来时用户可能已经切到别的集了。
-                        // 只有当前播放的还是这一集才重新 prepare，否则会把刚切过去的那一集抢回来。
-                        if(stillCurrent(item))prepare();
-                    }else{
-                        if(!stillCurrent(item))return;
+                    if(!playbackStarted||request!=playbackGeneration||isFinishing()||isDestroyed()||!stillCurrent(item))return;
+                    resolveTask=null;
+                    if(result.ok())prepareMedia(item,result.url,result);
+                    else{
                         connecting=false;
-                        setStatus("这条线路是网页播放页，解析失败："+result.error+"\n可以按「重试」再试一次，或返回详情换一条线路。");
+                        setStatus("无法解析这条线路："+result.error+"。可重试或换线路。");
                         showErrorActions();showPanel(true);endBuffering();
                     }
                 });
             });
         }catch(RejectedExecutionException e){
-            resolvingPage="";connecting=false;
-            setStatus("解析线程已关闭，请返回后重试");
+            connecting=false;setStatus("解析线程已关闭，请返回后重试");showErrorActions();
         }
     }
-    /** 解析回来时，当前播放的还是不是这一集（用户可能已经切走或列表已换）。 */
     private boolean stillCurrent(Catalog.Item item){
         return index>=0&&index<items.size()&&items.get(index)==item;
     }
     private boolean decodeFailure(PlaybackException e){int code=e.errorCode;return code==PlaybackException.ERROR_CODE_DECODING_FAILED||code==PlaybackException.ERROR_CODE_DECODER_INIT_FAILED||code==PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED||code==PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES;}
     private void handleError(PlaybackException e){
+        if(!playbackStarted||boundItem==null||!stillCurrent(boundItem))return;
         int code=e.errorCode;
+        if(!triedResolution&&!boundItem.live&&ShareResolver.maybePage(boundItem.url)
+            &&(code==PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+                ||code==PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                ||code==PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)){
+            resolveThenPrepare(boundItem);return;
+        }
         android.util.Log.w("LibreTV-Player","Playback error "+e.getErrorCodeName()+" ("+code+") live="+live()+" recoveries="+recoverCount);
         // A live stream that falls behind the sliding live window is not a real failure: the
         // stream itself is fine, the player just has to join the live edge again. Reconnect
@@ -912,7 +917,7 @@ public final class PlayerActivity extends Activity {
     // 当前倍速自己记一份：media3 这个版本的 ExoPlayer 没有 getPlaybackSpeed()，读不到当前值
     private void pickSpeed(){final float[] speeds={.75f,1f,1.25f,1.5f,2f};String[] labels={"0.75×","1.0×","1.25×","1.5×","2.0×"};int checked=1;for(int n=0;n<speeds.length;n++)if(Math.abs(playbackSpeed-speeds[n])<0.01f)checked=n;UiDialog.list(this,"播放速度",labels,checked,n->{playbackSpeed=speeds[n];if(player!=null)player.setPlaybackSpeed(playbackSpeed);});}
     private void pickRatio(){String[] labels={"适应屏幕","填满屏幕","裁切放大"};UiDialog.list(this,"画面显示",labels,-1,n->video.setResizeMode(new int[]{androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT,androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL,androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM}[n]));}
-    private void save(){if(player!=null&&!items.isEmpty()){resume=player.getCurrentPosition();autoplay=player.getPlayWhenReady();store.remember(items.get(index),resume);}}
+    private void save(){if(player!=null&&boundItem!=null&&stillCurrent(boundItem)){resume=player.getCurrentPosition();autoplay=player.getPlayWhenReady();store.remember(boundItem,resume);}}
     private void change(int delta){int next=index+delta;if(next<0||next>=items.size()){Ui.toast(this,"没有更多剧集");return;}save();index=next;resume=store.position(items.get(index).url);autoplay=true;prepare();}
     // Hiding the system bars in an immersive way makes Android 11 and newer raise the
     // "immersive mode confirmation" overlay, which takes the input focus and swallows the
@@ -923,10 +928,10 @@ public final class PlayerActivity extends Activity {
         else getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN,WindowManager.LayoutParams.FLAG_FULLSCREEN);
     }
     @Override public void onWindowFocusChanged(boolean has){super.onWindowFocusChanged(has);if(has)immersive();}
-    @Override protected void onStart(){super.onStart();if(!items.isEmpty())prepare();}
+    @Override protected void onStart(){super.onStart();playbackStarted=true;ui.removeCallbacks(bufferWatch);ui.postDelayed(bufferWatch,400);if(!items.isEmpty())prepare();}
     @Override protected void onResume(){super.onResume();}
     @Override protected void onPause(){endHoldSeek();super.onPause();}
-    @Override protected void onStop(){endHoldSeek();endBuffering();ui.removeCallbacks(bufferWatch);save();releasePlayer();if(video!=null)video.setKeepScreenOn(false);super.onStop();}
+    @Override protected void onStop(){playbackStarted=false;invalidateResolution();endHoldSeek();endBuffering();ui.removeCallbacks(bufferWatch);save();releasePlayer();if(video!=null)video.setKeepScreenOn(false);super.onStop();}
     /** 触控检测：播放页里点过屏幕（进度条、暂停等）也算「用过触控」，回到首页后不再显示扫码卡片。 */
     @Override public boolean dispatchTouchEvent(MotionEvent ev){LibreTvApplication.noteTouch(this,ev);return super.dispatchTouchEvent(ev);}
     @Override public boolean dispatchKeyEvent(KeyEvent event){
@@ -1125,5 +1130,5 @@ public final class PlayerActivity extends Activity {
      * 所以这里用「面板是否真的可见」判断，connecting 不参与。
      */
     @Override public boolean onKeyUp(int key,KeyEvent event){if(key==KeyEvent.KEYCODE_BACK){if(fullscreen){exitFullscreen();return true;}if(panelVisible()){hidePanel();return true;}finish();return true;}return super.onKeyUp(key,event);}
-    @Override protected void onDestroy(){if(resolver!=null){resolver.shutdownNow();resolver=null;}String file=getIntent().getStringExtra("playlistFile");if(isFinishing()&&file!=null&&file.startsWith("play-")&&!file.contains("/"))new java.io.File(getCacheDir(),file).delete();super.onDestroy();}
+    @Override protected void onDestroy(){invalidateResolution();if(resolver!=null){resolver.shutdownNow();resolver=null;}String file=getIntent().getStringExtra("playlistFile");if(isFinishing()&&file!=null&&file.startsWith("play-")&&!file.contains("/"))new java.io.File(getCacheDir(),file).delete();super.onDestroy();}
 }

@@ -52,9 +52,6 @@ public final class LibreTvApplication extends Application {
         super.onCreate();
         // 先装崩溃记录器，再做别的初始化 —— 越早装上，越可能记到真正的第一现场。
         recordCrashes(this);
-        // 顺手清掉上一次网页上传留下的安装包：私有缓存目录里文件管理器看不见，装完只能靠我们收拾。
-        // 扔到线程里做，别为几个字节的文件检查拖慢冷启动。
-        new Thread(()->ApkInstaller.cleanStale(this),"clean-update").start();
         // 旧系统（Android 8.0 以下）的根证书库缺少部分现代 CA，装上 Mozilla 证书包补齐。
         // Android 8.0 及以上直接用系统证书库，不加载补丁。
         if(Build.VERSION.SDK_INT<26)try{TlsCompat.install(this);}

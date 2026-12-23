@@ -1,9 +1,13 @@
 name: Build APK (no signing required)
 
 # 只做一件事：不配置任何签名密钥，也一定能出可安装的 APK。
-# 产物是 debug 签名（自签名，能直接装、能覆盖安装同名 debug 版），适合先验证功能。
+# 产物是 debug 签名，仅用于测试，不保证能覆盖任何旧包。
 on:
   workflow_dispatch:
+  push:
+    branches: ['fix/pr15-safety-*']
+  pull_request:
+    paths: ['android/**', '.github/workflows/build-apk-quick.yml']
 
 permissions:
   contents: read
@@ -31,10 +35,8 @@ jobs:
       - name: Android SDK
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
 
-      # 单元测试失败不拦 APK：这一步只是记录，出包优先
-      - name: Unit test
-        continue-on-error: true
-        run: gradle -p android --no-daemon testDebugUnitTest
+      - name: Unit test and lint
+        run: gradle -p android --no-daemon testDebugUnitTest lintDebug
 
       - name: Build debug APK
         run: gradle -p android --no-daemon assembleDebug
@@ -42,7 +44,7 @@ jobs:
       - name: Collect and verify
         run: |
           mkdir -p out
-          cp android/app/build/outputs/apk/debug/app-debug.apk out/LibreTV-App-v2.0.24-universal-debug.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk out/LibreTV-App-universal-debug.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose out/LibreTV-App-v2.0.24-universal-debug.apk
           "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging out/LibreTV-App-v2.0.24-universal-debug.apk | head -6
           cd out && sha256sum *.apk > SHA256SUMS.txt
@@ -62,3 +64,55 @@ jobs:
           path: |
             android/app/build/reports/
             android/build/reports/
+
+  device-test:
+    needs: apk
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - device: phone
+            api: 21
+            profile: Nexus 5
+            target: default
+            arch: x86
+            task: connectedDebugAndroidTest
+          - device: tv
+            api: 28
+            profile: tv_1080p
+            target: android-tv
+            arch: x86
+            task: connectedDebugAndroidTest
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.target }}
+          arch: ${{ matrix.arch }}
+          profile: ${{ matrix.profile }}
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: python3 android/tools/receive_test_screenshots.py & receiver=$!; trap 'kill "$receiver" 2>/dev/null || true' EXIT; gradle -p android --no-daemon ${{ matrix.task }}; result=$?; python3 android/tools/check_test_screenshots.py; shots=$?; if [ $result -ne 0 ]; then exit $result; fi; exit $shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-${{ matrix.device }}-test-reports
+          path: |
+            android/app/build/reports/
+            android/app/build/outputs/androidTest-results/
+            android/screenshots/

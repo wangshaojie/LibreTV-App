@@ -1,8 +1,4 @@
 name: Android universal APK
-
-# 与原版流程的差别：签名密钥变成可选。
-# 配了 ANDROID_KEYSTORE_BASE64 → 出正式签名的 release APK；
-# 没配 → 自动降级成 debug 签名 APK，照样能装，不再第一步就中断。
 on:
   workflow_dispatch:
     inputs:
@@ -10,90 +6,68 @@ on:
         description: Publish verified phone and TV APK to Releases
         type: boolean
         default: false
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-
-      - name: Resolve signing key
-        id: signing
+      - name: Decode private signing key
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$KEYSTORE" ]; then
-            printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/libretv-release.p12"
-            echo "have=1" >> "$GITHUB_OUTPUT"
-            echo "检测到签名密钥，构建正式签名 release APK"
-          else
-            echo "have=0" >> "$GITHUB_OUTPUT"
-            echo "::warning::未配置 ANDROID_KEYSTORE_BASE64，改为构建 debug 签名 APK（可直接安装，非正式签名）"
-          fi
-
+          test -n "$KEYSTORE"
+          printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/libretv-release.p12"
       - uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
-
       - name: Android SDK
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
-
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' >/dev/null
       - name: Build, test and lint
         env:
-          ANDROID_KEYSTORE_FILE: ${{ steps.signing.outputs.have == '1' && format('{0}/libretv-release.p12', runner.temp) || '' }}
+          ANDROID_KEYSTORE_FILE: ${{ runner.temp }}/libretv-release.p12
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-        run: |
-          if [ "${{ steps.signing.outputs.have }}" = "1" ]; then
-            gradle -p android --no-daemon testDebugUnitTest lintRelease assembleRelease
-          else
-            gradle -p android --no-daemon testDebugUnitTest lintDebug assembleDebug
-          fi
-
+        run: gradle -p android --no-daemon testDebugUnitTest lintRelease assembleRelease
       - name: Verify and package
+        id: package
         run: |
+          set -euo pipefail
           mkdir -p android-release
-          if [ "${{ steps.signing.outputs.have }}" = "1" ]; then
-            src=android/app/build/outputs/apk/release/app-release.apk
-            name=LibreTV-App-Android-v2.0.24-universal-android5.apk
-          else
-            src=android/app/build/outputs/apk/debug/app-debug.apk
-            name=LibreTV-App-Android-v2.0.24-universal-android5-debug.apk
-          fi
-          cp "$src" "android-release/$name"
-          for apk in android-release/*.apk; do "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$apk"; done
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging android-release/*.apk | head -6
-          git archive --format=zip --output=android-release/LibreTV-App-Android-v2.0.24-Source.zip HEAD
-          if [ -f android/使用说明.txt ]; then cp android/使用说明.txt android-release/LibreTV-App-Android-Guide.txt; fi
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          badging="$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")"
+          version="$(sed -n "s/.*versionName='\([^']*\)'.*/\1/p" <<< "$badging" | head -1)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          grep -q "sdkVersion:'21'" <<< "$badging"
+          grep -q "name='com.wangshaojie.libretv'" <<< "$badging"
+          cert="$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$apk")"
+          printf '%s\n' "$cert"
+          if grep -qi 'CN=Android Debug' <<< "$cert"; then echo "Refusing debug certificate"; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          cp "$apk" "android-release/LibreTV-App-Android-v${version}-universal-android5.apk"
+          git archive --format=zip --output="android-release/LibreTV-App-Android-v${version}-Source.zip" HEAD
+          cp android/使用说明.txt android-release/LibreTV-App-Android-Guide.txt
           cd android-release && sha256sum *.apk *.zip > SHA256SUMS.txt
-
       - uses: actions/upload-artifact@v4
         with:
           name: android-release
           path: android-release/
-
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: android-build-reports
           path: android/app/build/reports/
-
-  # 模拟器冒烟测试很慢（两个 AVD 各十几分钟），默认关闭。
-  # 想跑就把它改成 if: true；它会拖慢整条流水线，但不影响上面 APK 的产出。
   device-test:
-    if: false
     needs: build
     strategy:
       fail-fast: false
@@ -135,11 +109,18 @@ jobs:
           profile: ${{ matrix.profile }}
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: gradle -p android --no-daemon ${{ matrix.task }}
-
+          script: python3 android/tools/receive_test_screenshots.py & receiver=$!; trap 'kill "$receiver" 2>/dev/null || true' EXIT; gradle -p android --no-daemon ${{ matrix.task }}; result=$?; python3 android/tools/check_test_screenshots.py; shots=$?; if [ $result -ne 0 ]; then exit $result; fi; exit $shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-${{ matrix.device }}-test-reports
+          path: |
+            android/app/build/reports/
+            android/app/build/outputs/androidTest-results/
+            android/screenshots/
   publish:
     if: inputs.publish
-    needs: [build]
+    needs: [build, device-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -149,9 +130,15 @@ jobs:
         with:
           name: android-release
           path: android-release
-      - name: Publish APK
+      - name: Publish signed APK
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          gh release create android-v2.0.24 --target "$GITHUB_SHA" --draft --title '静观 TV Android 2.0.24 · 通用版' --notes-file android/RELEASE.md android-release/*
-          gh release edit android-v2.0.24 --draft=false --latest
+          set -euo pipefail
+          tag="android-v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "Release/tag already exists: $tag"; exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --draft --title "静观 TV Android $VERSION · 通用版" --notes-file android/RELEASE.md android-release/*
+          gh release edit "$tag" --draft=false --latest

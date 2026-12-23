@@ -71,7 +71,8 @@ public final class MainActivity extends Activity {
     /** 局域网配置服务：只在源管理 / 订阅管理页面存在期间监听，离开即关闭 */
     private ConfigServer configServer;
     /** 访问口令：跨「关服务再开」保持不变，否则手机上已经打开的配置页会全部变成「页面已过期」 */
-    private String configToken;
+    private int configGeneration;
+    private boolean foreground,configEnabled;
     /** 配置服务的访问地址 / 启动失败原因；null 表示正在启动 */
     private String configAddress,configProblem;
     private boolean configStarting;
@@ -94,6 +95,15 @@ public final class MainActivity extends Activity {
      * 这条线程上的任务只在页面销毁时优雅关闭（shutdown，不中断）。
      */
     private final ExecutorService syncTasks=Executors.newSingleThreadExecutor();
+    private final Handler subscriptionTimer=new Handler(Looper.getMainLooper());
+    private boolean autoSyncInProgress;
+    private final Runnable subscriptionTick=new Runnable(){
+        @Override public void run(){
+            if(!foreground||isDestroyed())return;
+            syncSubscriptions(false);
+            subscriptionTimer.postDelayed(this,60L*1000);
+        }
+    };
     /**
      * 配置服务启动专用线程。
      *
@@ -109,7 +119,7 @@ public final class MainActivity extends Activity {
      * 用户看到的现象是「我删掉的源又回来了」「刚加的订阅源少了几个」，
      * 看起来像崩溃，其实是被自己的另一次同步覆盖了。
      */
-    private static final Object SOURCES_LOCK=new Object();
+    private static final Object SOURCES_LOCK=Subscriptions.LOCK;
 
     // ---- 返回栈与位置保持 ----
     /**
@@ -186,8 +196,8 @@ public final class MainActivity extends Activity {
         if(!tv)root.addView(navWrap,new LinearLayout.LayoutParams(-1,Ui.dp(this,72)));setContentView(root);channelHealth=store.object("channel-health");restorePage(b);
         if(!tv){root.setFocusableInTouchMode(true);root.requestFocus();}
         syncOfficialSources(false);
-        // 在线订阅：用户自己填的 JSON 清单地址，每 6 小时或每次启动拉一次
-        syncSubscriptions(false);
+        // 在线订阅：用户自己填的 JSON 清单地址，按设定周期在前台拉取
+
         // 上一次启动异常退出的话，把崩溃现场摆出来：
         // 手机端往往连不上 adb，拿不到 logcat，用户光说「闪退了」没法定位，
         // 让他截图这一屏就够了。
@@ -516,6 +526,12 @@ public final class MainActivity extends Activity {
         LinearLayout box=mineQrBox;
         if(box==null||isFinishing()||isDestroyed())return;
         box.removeAllViews();
+        if(!configEnabled){
+            Button enable=Ui.soft(this,"开启手机配置",()->{configEnabled=true;configGaveUp=false;renderMineQr();});
+            box.addView(enable);box.addView(Ui.label(this,"仅可信 Wi-Fi · 10 分钟有效",11,Ui.MUTED));
+            box.post(this::fitMineQr);
+            return;
+        }
         String address=configAddress;
         if(address==null){
             TextView hint=Ui.label(this,configStarting?"正在准备扫码页…":"配置页不可用，点这里重试",12,Ui.MUTED);
@@ -544,6 +560,7 @@ public final class MainActivity extends Activity {
         image.setContentDescription("扫码改配置：打开放大二维码");
         image.setOnClickListener(v->showQrDialog(address));
         box.addView(image,new LinearLayout.LayoutParams(side,side));
+        box.addView(Ui.soft(this,"关闭手机配置",()->{stopConfigServer();renderMineQr();}));
         box.post(this::fitMineQr);
     }
     /** 二维码撑成左列高矮：顶部对齐「我的放映厅」，底部对齐统计行 */
@@ -806,7 +823,7 @@ public final class MainActivity extends Activity {
         if(configAddress==null){
             card.addView(Ui.label(this,configStarting?"正在准备扫码页…":(configProblem==null?"扫码页暂不可用":configProblem),12,Ui.MUTED));
             card.addView(Ui.gap(this,4));
-            card.addView(Ui.label(this,"电视和手机要在同一个 Wi-Fi",11,Ui.FAINT));
+            card.addView(Ui.label(this,"仅在可信的同一个 Wi-Fi 下使用",11,Ui.FAINT));
             positionSearchTip();
             // 服务是异步启动的，几百毫秒后再补一次；失败就停手，不无限重试
             card.postDelayed(()->{
@@ -816,7 +833,7 @@ public final class MainActivity extends Activity {
             return;
         }
         int size=Ui.dp(this,tv?240:160);
-        Bitmap code=QrCode.bitmap(configAddress+"/type",size);
+        Bitmap code=QrCode.bitmap(configAddress,size);
         if(code!=null){
             ImageView image=new ImageView(this);
             image.setImageBitmap(code);
@@ -830,7 +847,7 @@ public final class MainActivity extends Activity {
             card.addView(image,lp);
             card.addView(Ui.gap(this,8));
         }
-        TextView link=Ui.label(this,configAddress,13,Ui.TEXT);
+        TextView link=Ui.label(this,"仅限可信 Wi-Fi · 10 分钟有效",13,Ui.TEXT);
         link.setGravity(Gravity.CENTER_HORIZONTAL);
         link.setSingleLine(true);
         link.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
@@ -1265,10 +1282,10 @@ public final class MainActivity extends Activity {
     private final ConfigServer.Host configHost=new ConfigServer.Host(){
         /** 手机输入页提交的词：HTTP 线程上来的，必须回到界面线程再动视图 */
         @Override public void typed(final String text){
-            runOnUiThread(()->onTypedFromPhone(text));
+            runOnUiThread(()->{if(foreground&&!isFinishing()&&!isDestroyed())onTypedFromPhone(text);});
         }
         public JSONObject snapshot(){
-            JSONObject out=new JSONObject();
+            synchronized(SOURCES_LOCK){JSONObject out=new JSONObject();
             try{
                 out.put("sources",store.array("sources"));
                 JSONArray subs=new JSONArray();
@@ -1291,11 +1308,11 @@ public final class MainActivity extends Activity {
                 out.put("tvTags",new JSONArray(Arrays.asList(DoubanCategories.TV_TAGS)));
                 out.put("version",BuildConfig.VERSION_NAME);
             }catch(Exception ignored){}
-            return out;
+            return out;}
         }
         public String apply(JSONObject command){
             String op=command.optString("op");
-            try{
+            synchronized(SOURCES_LOCK){try{
                 if(op.startsWith("source."))return applySource(op,command);
                 if(op.equals("sub.add")){
                     String url=Catalog.httpUrl(command.optString("url"),null);
@@ -1312,7 +1329,7 @@ public final class MainActivity extends Activity {
                 }
                 if(op.equals("sub.sync")){
                     String url=command.optString("url");
-                    if(url.isEmpty())return "缺少订阅地址";
+                    if(url.isEmpty()||!Subscriptions.urls(store).contains(url))return "订阅已不存在";
                     syncSubscription(url,false);
                     return null;
                 }
@@ -1378,7 +1395,7 @@ public final class MainActivity extends Activity {
                 return "未知操作："+op;
             }catch(Exception e){
                 return error(e);
-            }
+            }}
         }
         public void onChanged(){
             runOnUiThread(()->{
@@ -1391,102 +1408,19 @@ public final class MainActivity extends Activity {
             });
         }
         /**
-         * 网页上传完 APK，立刻在电视上拉起系统安装界面。
-         *
-         * 这个方法跑在 HTTP 请求线程上，所以真正的 startActivity 要扔回界面线程；
-         * 但「有没有允许安装未知应用」这类判断能在当前线程做，好在浏览器里直接给出原因。
-         */
-        public String installPackage(File apk){
-            if(apk==null||!apk.isFile())return "安装包没有保存成功";
-            // 不在这里用 canRequestPackageInstalls() 判死了：不少电视 ROM 压根没做「按应用授权
-            // 安装未知应用」那一页，这个查询会误报 false，而它的系统安装界面照着能装。
-            // 改成真去装，系统真拒了再引导 —— 那才是用户需要看到的提示。
-            final File packageFile=apk;
-            runOnUiThread(()->{
-                if(isFinishing()||isDestroyed())return;
-                Ui.toast(MainActivity.this,"正在打开安装界面…");
-                ApkInstaller.install(MainActivity.this,packageFile,MainActivity.this::openUnknownSourceSettings);
-            });
-            return null;
-        }
-        /**
          * 网页「下载配置文件」：把本机全部配置项原样打包成 JSON。
          *
          * 收藏、观看记录、搜索历史和 position: 续播进度都不算配置，一并跳过；
          * 其余键连类型一起带走 —— 以后新增偏好项不用再回来改这里。
          */
         public String exportJson(){
-            try{
-                JSONObject data=new JSONObject();
-                Map<String,?> all=getSharedPreferences("libretv",MODE_PRIVATE).getAll();
-                for(Map.Entry<String,?> entry:all.entrySet()){
-                    String key=entry.getKey();
-                    if(key.equals("favorites")||key.equals("history")||key.equals("searches")||key.startsWith("position:"))continue;
-                    Object value=entry.getValue();
-                    if(value==null)continue;
-                    String type=value instanceof Boolean?"boolean":value instanceof Integer||value instanceof Long?"number":"string";
-                    data.put(key,new JSONObject().put("type",type).put("value",String.valueOf(value)));
-                }
-                JSONObject root=new JSONObject().put("app","静观 TV").put("version",BuildConfig.VERSION_NAME)
-                    .put("exportedAt",System.currentTimeMillis()).put("data",data);
-                return root.toString(2);
-            }catch(Exception e){
-                try{return new JSONObject().put("error",error(e)).toString();}catch(Exception ignored){return "{}";}
-            }
+            try{return ConfigBackup.export(store).toString(2);}catch(Exception e){return "{}";}
         }
-        /** 网页「上传配置文件」：返回 null 表示已写入，否则是给浏览器看的错误文案 */
         public String importJson(String text){
-            try{
-                JSONObject data=new JSONObject(text).optJSONObject("data");
-                if(data==null)return "这个文件不是静观 TV 导出的配置";
-                SharedPreferences.Editor editor=getSharedPreferences("libretv",MODE_PRIVATE).edit();
-                for(Iterator<String> keys=data.keys();keys.hasNext();){
-                    String key=keys.next();
-                    // 导出的文件里本来就没有这些；万一被手工改过，也不许顺手覆盖收藏和记录
-                    if(key.equals("favorites")||key.equals("history")||key.equals("searches")||key.startsWith("position:"))continue;
-                    JSONObject item=data.optJSONObject(key);
-                    if(item==null)continue;
-                    String value=item.optString("value"),type=item.optString("type","string");
-                    if(type.equals("boolean"))editor.putBoolean(key,"true".equals(value));
-                    else if(type.equals("number")){
-                        try{editor.putLong(key,Long.parseLong(value));}catch(Exception ignored){editor.putString(key,value);}
-                    }else editor.putString(key,value);
-                }
-                editor.apply();
-                channelHealth=store.object("channel-health");
-                return null;
-            }catch(Exception e){
-                return error(e);
-            }
+            try{ConfigBackup.parse(new JSONObject(text)).apply(store);return null;}
+            catch(Exception e){return error(e);}
         }
     };
-    /**
-     * 引导用户打开「安装未知应用」。
-     *
-     * 国产 TV ROM 上这一页经常整页缺失，或者 resolve 得到却是个空壳，
-     * 所以不能只试一个 Intent 就罢手：先按 AOSP 的标准入口（按应用），
-     * 再退到应用详情页（有的 ROM 把开关塞在这里），最后退到安全设置；
-     * 三处都不可用才弹框，直接给出 adb 授权命令 —— 那台电视上这是唯一可行的办法。
-     */
-    private void openUnknownSourceSettings(){
-        if(isFinishing()||isDestroyed())return;
-        if(android.os.Build.VERSION.SDK_INT>=26&&tryStart(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-            android.net.Uri.parse("package:"+getPackageName()))))return;
-        if(tryStart(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            android.net.Uri.parse("package:"+getPackageName()))))return;
-        if(tryStart(new Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)))return;
-        UiDialog.message(this,"需要允许安装未知应用","这台电视的设置里没有「安装未知应用」这一项（部分电视 ROM 直接把这页去掉了）。\n\n可以临时用电脑连电视执行一条命令授权：\n\nadb shell appops set "+getPackageName()+" REQUEST_INSTALL_PACKAGES allow\n\n授权后重新上传安装包即可；也可以把安装包拷到 U 盘，用电视自带的文件管理器点开安装。");
-    }
-    /** 只在目标设置页确实存在时才跳，避免落到空白页或直接抛 ActivityNotFound */
-    private boolean tryStart(Intent intent){
-        try{
-            if(intent.resolveActivity(getPackageManager())==null)return false;
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(intent);
-            return true;
-        }catch(Throwable e){return false;}
-    }
-
     private String applySource(String op,JSONObject command)throws Exception{
         synchronized(SOURCES_LOCK){
         JSONArray array=store.array("sources");
@@ -1502,18 +1436,16 @@ public final class MainActivity extends Activity {
             JSONObject old=at>=0?array.optJSONObject(at):null;
             // 编辑时不覆盖原来的启用状态：用户停用过的源，改个名字不该被偷偷打开
             boolean enabled=old!=null?old.optBoolean("enabled",true):command.optBoolean("enabled",true);
-            JSONObject item=new JSONObject().put("name",name).put("url",url).put("type",type).put("enabled",enabled);
-            if(at>=0){
-                if(old!=null){
-                    // 官方 / 订阅标记必须带过去，否则以后同步会把这条当成用户自建源而永远不再更新
-                    if(old.optBoolean("official",false))item.put("official",true);
-                    if(!old.optString("sub").isEmpty())item.put("sub",old.optString("sub"));
-                }
-                array.put(at,item);
-            }else{
-                if(indexOfSource(array,type+":"+stripSlash(url))>=0)return "这个地址已经在列表里了";
-                array.put(item);
+            String newKey=Subscriptions.typeKey(type,url);
+            int duplicate=indexOfSource(array,newKey);
+            if(duplicate>=0&&duplicate!=at)return "这个地址已经在列表里了";
+            JSONObject item=old!=null&&newKey.equals(key)?new JSONObject(old.toString()):new JSONObject();
+            item.put("name",name).put("url",url).put("type",type).put("enabled",enabled).put("manual",true);
+            if(old!=null&&!newKey.equals(key)){
+                if(old.optBoolean("official",false))OfficialSources.dismiss(store,old.optString("type"),old.optString("url"));
+                if(Subscriptions.isManaged(old))Subscriptions.dismiss(store,old.optString("type"),old.optString("url"));
             }
+            if(at>=0)array.put(at,item);else array.put(item);
             store.put("sources",array);
             return null;
         }
@@ -1536,7 +1468,7 @@ public final class MainActivity extends Activity {
             store.put("sources",next);
             if(source!=null){
                 if(source.optBoolean("official",false))OfficialSources.dismiss(store,source.optString("type"),source.optString("url"));
-                if(!source.optString("sub").isEmpty())Subscriptions.dismiss(store,source.optString("type"),source.optString("url"));
+                if(Subscriptions.isManaged(source))Subscriptions.dismiss(store,source.optString("type"),source.optString("url"));
             }
             return null;
         }
@@ -1548,30 +1480,11 @@ public final class MainActivity extends Activity {
         for(int n=0;n<array.length();n++){
             JSONObject source=array.optJSONObject(n);
             if(source==null)continue;
-            if((source.optString("type")+":"+stripSlash(source.optString("url"))).equals(key))return n;
+            if(Subscriptions.sourceKey(source).equals(key))return n;
         }
         return -1;
     }
     private static String stripSlash(String url){return url==null?"":url.replaceAll("/+$","");}
-
-    /**
-     * 访问口令：第一次进入配置页时生成，写进本地配置并一直复用。
-     *
-     * 不能每次新建服务都换一个：页面在 onPause 里关服务、回来再开，
-     * 手机浏览器上那张已经打开的配置页会因为口令对不上全部变成「页面已过期」，
-     * 用户只会觉得「这功能时好时坏」。
-     */
-    private String configToken(){
-        if(configToken==null||configToken.isEmpty()){
-            configToken=store.object("config").optString("token");
-            if(configToken.isEmpty()){
-                configToken=Long.toHexString(System.nanoTime())+Integer.toHexString((int)(Math.random()*0xFFFFFF));
-                try{JSONObject saved=store.object("config");saved.put("token",configToken);store.putObject("config",saved);}
-                catch(Exception ignored){}
-            }
-        }
-        return configToken;
-    }
 
     /**
      * 确保监听在跑。
@@ -1581,7 +1494,13 @@ public final class MainActivity extends Activity {
      * 运气差一点还会被判成 ANR。所以这里只是提交任务，结果回来后重建页面。
      */
     private void ensureConfigServer(){
-        if(configServer!=null&&configServer.running()){configAddress=configServer.address();configStarting=false;return;}
+        if(!foreground)return;
+        final boolean configuration=page.equals("my");
+        if(configuration&&!configEnabled)return;
+        if(configServer!=null&&configServer.active()&&configServer.configuration()==configuration){
+            configAddress=configServer.pairingAddress();configStarting=false;return;
+        }
+        if(configServer!=null){stopConfigServer();configEnabled=configuration;}
         if(configGaveUp)return;
         if(configStarting){
             // 启动任务万一被丢掉，configStarting 会永久为 true，页面上就永远停在「正在启动配置服务…」。
@@ -1590,15 +1509,15 @@ public final class MainActivity extends Activity {
             configStarting=false;
         }
         configStarting=true;configStartAt=System.currentTimeMillis();configAddress=null;configProblem=null;
-        final String token=configToken();
+        final int request=++configGeneration;
         try{
         // 同样不受 reset() 影响：页面重建时不能把正在 bind 端口的任务掐掉。
         configTasks.submit(()->{
             ConfigServer created=null;String address=null,problem=null;
             try{
-                created=new ConfigServer(configHost,token,new File(getCacheDir(),"update"));
+                created=new ConfigServer(configHost,configuration);
                 created.start();
-                address=created.address();
+                address=created.pairingAddress();
             }catch(Throwable e){
                 problem="配置服务启动失败："+error(e);
                 if(created!=null)try{created.stop();}catch(Throwable ignored){}
@@ -1606,10 +1525,14 @@ public final class MainActivity extends Activity {
             }
             final ConfigServer server=created;final String addr=address;final String fail=problem;
             runOnUiThread(()->{
+                if(request!=configGeneration||!foreground){
+                    if(server!=null)server.stop();
+                    return;
+                }
                 configStarting=false;
                 boolean alive=!isFinishing()&&!isDestroyed();
                 // 「我的」页常驻码、搜索框打字码都用这台服务，别的页面不需要
-                boolean wanted=alive&&(page.equals("my")||searchTip!=null);
+                boolean wanted=alive&&(configuration?page.equals("my")&&configEnabled:searchTip!=null&&!page.equals("my"));
                 if(server==null||addr==null){
                     configGaveUp=true;
                     // 手上已经有一个在跑的服务，就别被这次失败的兜底重试抹掉
@@ -1632,6 +1555,9 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 configServer=server;configAddress=addr;configProblem=null;
+                new Handler(Looper.getMainLooper()).postDelayed(()->{
+                    if(configServer==server){stopConfigServer();if(foreground){if(page.equals("my"))renderMineQr();else if(searchTip!=null){ensureConfigServer();renderSearchTip();}}}
+                },10L*60*1000);
                 // 二维码在「我的」页顶部那一块里，只重画那一格，整页不重建（别把焦点冲掉）；
                 // 搜索框那张是浮层，同样只重画卡片
                 if(page.equals("my"))renderMineQr();else renderSearchTip();
@@ -1643,6 +1569,7 @@ public final class MainActivity extends Activity {
         }
     }
     private void stopConfigServer(){
+        configGeneration++;configEnabled=false;
         ConfigServer running=configServer;
         configServer=null;configAddress=null;configProblem=null;configStarting=false;configGaveUp=false;
         if(running!=null)try{running.stop();}catch(Throwable ignored){}
@@ -1761,7 +1688,8 @@ public final class MainActivity extends Activity {
     private void syncSubscriptions(boolean manual){
         List<String> subs=Subscriptions.urls(store);
         if(subs.isEmpty()){if(manual)Ui.toast(this,"还没有添加订阅");return;}
-        if(!manual&&!Subscriptions.due(store,System.currentTimeMillis()))return;
+        if(!manual&&(autoSyncInProgress||!Subscriptions.due(store,System.currentTimeMillis())))return;
+        if(!manual)autoSyncInProgress=true;
         if(manual)Ui.toast(this,"正在更新 "+subs.size()+" 个订阅…");
         try{
         // 走 syncTasks 而不是 workers：workers 的任务都记在 tasks 上，reset() 会 cancel(true)。
@@ -1772,9 +1700,10 @@ public final class MainActivity extends Activity {
                 try{ok+=applySubscription(url);}
                 catch(Exception e){failed++;last=error(e);}
             }
-            if(failed==0)Subscriptions.markSynced(store,System.currentTimeMillis());
+            Subscriptions.markSynced(store,System.currentTimeMillis());
             final int good=ok,bad=failed;final String issue=last;
             runOnUiThread(()->{
+                if(!manual)autoSyncInProgress=false;
                 if(isFinishing()||isDestroyed())return;
                 if(manual){
                     if(bad==0)Ui.toast(this,"订阅已更新，共 "+good+" 个源");
@@ -1784,6 +1713,7 @@ public final class MainActivity extends Activity {
             });
         });
         }catch(RejectedExecutionException e){
+            if(!manual)autoSyncInProgress=false;
             if(manual)Ui.message(this,"订阅更新失败：页面已关闭");
         }
     }
@@ -1819,19 +1749,23 @@ public final class MainActivity extends Activity {
     }
     /** 拉取并合并一个订阅，返回它当前带来的源数量。异常交给调用方转成提示。 */
     private int applySubscription(String url)throws Exception{
-        String text;
-        try{text=Net.get(url);}
-        catch(Exception e){Subscriptions.record(store,url,System.currentTimeMillis(),0,error(e));throw e;}
+        final String id=Subscriptions.activeId(store,url);
+        if(id.isEmpty())return 0;
         List<JSONObject> incoming;
-        try{incoming=Subscriptions.parse(text);}
-        catch(Exception e){Subscriptions.record(store,url,System.currentTimeMillis(),0,error(e));throw e;}
-        // 读-合并-写回必须独占：官方清单同步和浏览器端改源也在动同一个列表
+        try{incoming=Subscriptions.parse(Net.get(url));}
+        catch(Exception e){
+            synchronized(SOURCES_LOCK){
+                if(id.equals(Subscriptions.activeId(store,url)))Subscriptions.record(store,url,System.currentTimeMillis(),0,error(e));
+            }
+            throw e;
+        }
         synchronized(SOURCES_LOCK){
+            if(!id.equals(Subscriptions.activeId(store,url)))return 0;
             JSONArray local=store.array("sources");
             Subscriptions.merge(local,incoming,Subscriptions.readDismissed(store),url);
             store.put("sources",local);
             int mine=0;
-            for(int n=0;n<local.length();n++){JSONObject source=local.optJSONObject(n);if(source!=null&&url.equals(source.optString("sub")))mine++;}
+            for(int n=0;n<local.length();n++){JSONObject source=local.optJSONObject(n);if(source!=null&&Subscriptions.ownedBy(source,url))mine++;}
             Subscriptions.record(store,url,System.currentTimeMillis(),mine,null);
             return mine;
         }
@@ -1849,7 +1783,7 @@ public final class MainActivity extends Activity {
         body.addView(Ui.gap(this,10));
         LinearLayout tools=Ui.row(this);
         tools.addView(Ui.primary(this,"全部测活",()->ProbeActivity.launch(this,"sources")));
-        tools.addView(Ui.soft(this,"添加源",()->editSource(-1)));
+        tools.addView(Ui.soft(this,"添加源",()->editSource(null)));
         tools.addView(Ui.soft(this,"订阅",this::subscriptions));
         tools.addView(Ui.soft(this,"官方清单",()->syncOfficialSources(true)));
         tools.addView(Ui.soft(this,"导入导出",this::transfer));
@@ -1881,15 +1815,16 @@ public final class MainActivity extends Activity {
         JSONObject result=health.optJSONObject(source.optString("url"));
         final String name=source.optString("name");
         final boolean on=source.optBoolean("enabled",true);
+        final String sourceKey=Subscriptions.sourceKey(source);
         LinearLayout card=Ui.panel(this);
         Ui.focusable(card,this);
         card.setBackground(Ui.focus());
         card.setContentDescription("源 "+name);
-        card.setOnClickListener(v->sourceOptions(at));
+        card.setOnClickListener(v->sourceOptions(sourceKey));
         LinearLayout line=Ui.row(this);
         line.addView(Ui.label(this,name,17,Ui.TEXT),new LinearLayout.LayoutParams(0,-2,1));
         Button enabled=Ui.soft(this,on?"已启用":"已停用",()->{
-            try{source.put("enabled",!source.optBoolean("enabled",true));store.put("sources",array);sources();}catch(Exception ignored){}
+            try{String error=applySource("source.toggle",new JSONObject().put("key",sourceKey));if(error!=null)Ui.message(this,error);sources();}catch(Exception e){Ui.message(this,error(e));}
         });
         // desc 不随启用状态变：切换一次会重建页面，靠它才能把焦点还原回同一个开关
         enabled.setContentDescription("启用开关 "+name);
@@ -1902,22 +1837,29 @@ public final class MainActivity extends Activity {
         address.setMaxLines(1);address.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         card.addView(address);
         LinearLayout actions=Ui.row(this);
-        Button edit=Ui.soft(this,"编辑",()->editSource(at));
+        Button edit=Ui.soft(this,"编辑",()->editSource(sourceKey));
         edit.setContentDescription("编辑 "+name);
-        Button more=Ui.soft(this,"更多",()->sourceOptions(at));
+        Button more=Ui.soft(this,"更多",()->sourceOptions(sourceKey));
         more.setContentDescription("更多操作 "+name);
         actions.addView(edit);actions.addView(more);
         card.addView(actions);
         return card;
     }
-    private void sourceOptions(int at){JSONObject source=store.array("sources").optJSONObject(at);if(source==null)return;UiDialog.list(this,source.optString("name"),new String[]{"测试可用性","编辑","删除"},-1,n->{if(n==0)testSource(source);else if(n==1)editSource(at);else UiDialog.confirm(this,"删除这个源？","删除后该源不再参与搜索与直播，可以随时重新添加。","取消","删除",()->{JSONArray a=store.array("sources"),next=new JSONArray();for(int k=0;k<a.length();k++)if(k!=at)next.put(a.optJSONObject(k));store.put("sources",next);
-            // 官方源被用户删除后不再自动加回；用户自己添加的源不受影响
-            if(source.optBoolean("official",false))OfficialSources.dismiss(store,source.optString("type"),source.optString("url"));
-            // 订阅带来的源删掉后也不再自动加回，否则下次同步又冒出来
-            if(!source.optString("sub").isEmpty())Subscriptions.dismiss(store,source.optString("type"),source.optString("url"));
-            sources();});});}
-    private void editSource(int at){
-        JSONArray array=store.array("sources");JSONObject old=at>=0?array.optJSONObject(at):null;
+    private void sourceOptions(String key){
+        JSONArray current=store.array("sources");int at=indexOfSource(current,key);
+        JSONObject source=current.optJSONObject(at);if(source==null){sources();return;}
+        UiDialog.list(this,source.optString("name"),new String[]{"测试可用性","编辑","删除"},-1,n->{
+            if(n==0)testSource(source);else if(n==1)editSource(key);
+            else UiDialog.confirm(this,"删除这个源？","删除后该源不再参与搜索与直播，可以随时重新添加。","取消","删除",()->{
+                try{String failure=applySource("source.remove",new JSONObject().put("key",key));if(failure!=null)Ui.message(this,failure);sources();}
+                catch(Exception e){Ui.message(this,error(e));}
+            });
+        });
+    }
+    private void editSource(String key){
+        JSONArray array=store.array("sources");int at=key==null?-1:indexOfSource(array,key);
+        JSONObject old=at>=0?array.optJSONObject(at):null;
+        if(key!=null&&old==null){Ui.message(this,"该源已不存在");sources();return;}
         LinearLayout fields=Ui.column(this);int p=Ui.dp(this,18);fields.setPadding(p,p,p,p);EditText name=Ui.input(this,"源名称"),url=Ui.input(this,"https://…（M3U 列表或 CMS API）");url.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);
         // 类型选择也用胶囊，不用系统 Spinner
         final int[] typeIndex={0};final LinearLayout typeRow=Ui.row(this);
@@ -1926,10 +1868,19 @@ public final class MainActivity extends Activity {
         typeRow.addView(live);typeRow.addView(vod);
         fields.addView(Ui.label(this,"类型",13,Ui.MUTED));fields.addView(Ui.gap(this,8));fields.addView(typeRow);fields.addView(Ui.gap(this,12));fields.addView(name);fields.addView(Ui.gap(this,10));fields.addView(url);
         if(old!=null){name.setText(old.optString("name"));url.setText(old.optString("url"));if(old.optString("type").equals("vod")){typeIndex[0]=1;markChip(typeRow,1);}}
-        UiDialog.form(this,at<0?"添加源":"编辑源",fields,"取消","保存",()->{String address=Catalog.httpUrl(url.getText().toString(),null);if(address==null){url.setError("请输入有效的 HTTP/HTTPS 地址");return false;}try{JSONObject item=new JSONObject().put("name",name.getText().toString().trim().isEmpty()?"自定义源":name.getText().toString().trim()).put("url",address).put("type",typeIndex[0]==0?"live":"vod");if(at>=0)array.put(at,item);else array.put(item);store.put("sources",array);sources();return true;}catch(Exception e){Ui.message(this,error(e));return false;}});
+        UiDialog.form(this,key==null?"添加源":"编辑源",fields,"取消","保存",()->{
+            try{
+                JSONObject command=new JSONObject().put("name",name.getText().toString()).put("url",url.getText().toString())
+                    .put("type",typeIndex[0]==0?"live":"vod");
+                if(key!=null)command.put("key",key);
+                String failure=applySource(key==null?"source.add":"source.update",command);
+                if(failure!=null){Ui.message(this,failure);return false;}
+                sources();return true;
+            }catch(Exception e){Ui.message(this,error(e));return false;}
+        });
     }
     private void testSource(JSONObject source){Ui.toast(this,"正在检测…");int token=generation;tasks.add(workers.submit(()->{Probe.Session session=new Probe.Session();Catalog.Item item=new Catalog.Item();item.title=source.optString("name");item.source=source.optString("url");item.live=source.optString("type").equals("live");item.url=item.live?item.source:cmsUrl(item.source,"videolist",null,null);Probe.Result result=session.check(item,true);session.cancel();runOnUiThread(()->{JSONObject health=store.object("source-health");try{health.put(item.source,result.json());store.putObject("source-health",health);}catch(Exception ignored){}if(!current(token))return;if(page.equals("sources"))sources();Ui.message(this,result.ok?"可连接 · "+result.count+" 项 · "+result.millis+" ms":"检测失败："+result.error);});}));}
-    private void transfer(){UiDialog.list(this,"源配置迁移",new String[]{"导入 JSON 文件","导出配置、收藏和记录","导出为 TVBox 订阅"},-1,n->{
+    private void transfer(){UiDialog.list(this,"源配置迁移",new String[]{"导入 JSON 文件","导出完整备份","导出为 TVBox 订阅"},-1,n->{
         Intent intent=n==0?new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE):new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,n==1?"LibreTV-App-settings.json":"LibreTV-TVBox.json");
         try{
             startActivityForResult(intent,n==0?21:n==1?22:23);
@@ -1944,7 +1895,7 @@ public final class MainActivity extends Activity {
         }
     });}
     @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(result!=RESULT_OK||data==null||data.getData()==null)return;try{
-        if(request==22){JSONObject json=new JSONObject().put("version",1).put("sources",store.array("sources")).put("favorites",store.array("favorites")).put("history",store.array("history")).put("positions",store.exportPositions()).put("preferences",store.object("preferences"));try(OutputStream out=getContentResolver().openOutputStream(data.getData())){out.write(json.toString(2).getBytes("UTF-8"));}Ui.toast(this,"已导出配置");}
+        if(request==22){JSONObject json=ConfigBackup.export(store).put("backup","full").put("favorites",store.array("favorites")).put("history",store.array("history")).put("positions",store.exportPositions());try(OutputStream out=getContentResolver().openOutputStream(data.getData())){out.write(json.toString(2).getBytes("UTF-8"));}Ui.toast(this,"已导出配置");}
         else if(request==23){
             // 导出为 TVBox 订阅：只带当前启用的源；没有可导出的源时不要留下一个空文件
             JSONObject tvbox=TvboxExport.build(store.array("sources"));
@@ -1953,7 +1904,40 @@ public final class MainActivity extends Activity {
             try(OutputStream out=getContentResolver().openOutputStream(data.getData())){out.write(tvbox.toString(2).getBytes("UTF-8"));}
             Ui.toast(this,"已导出 TVBox 订阅："+sites+" 个点播站点、" +lives+" 个直播源");
         }
-        else if(request==21){ByteArrayOutputStream out=new ByteArrayOutputStream();try(InputStream in=getContentResolver().openInputStream(data.getData())){byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1){if(out.size()+n>2*1024*1024)throw new IOException("配置超过 2 MB");out.write(b,0,n);}}JSONObject j=new JSONObject(out.toString("UTF-8"));JSONArray imported=new JSONArray();appendSources(imported,j.optJSONArray("sources"),"vod");appendSources(imported,j.optJSONArray("liveSources"),"live");JSONObject settings=j.optJSONObject("settings");JSONObject desktop=j.optJSONObject("data");if(desktop!=null&&desktop.optString("libretv-settings").length()>0){JSONObject wrapped=new JSONObject(desktop.optString("libretv-settings"));settings=wrapped.optJSONObject("state");}if(settings!=null){appendSources(imported,settings.optJSONArray("customAPIs"),"vod");appendSources(imported,settings.optJSONArray("liveSubscriptions"),"live");}if(imported.length()==0)throw new IOException("配置中没有有效的源");UiDialog.confirm(this,"导入 "+imported.length()+" 个源？","将替换当前源配置，本地收藏与记录不受影响。","取消","导入",()->{store.put("sources",imported);if(j.optJSONArray("favorites")!=null)store.put("favorites",j.optJSONArray("favorites"));if(j.optJSONArray("history")!=null)store.put("history",j.optJSONArray("history"));store.importPositions(j.optJSONObject("positions"));if(j.optJSONObject("preferences")!=null)store.putObject("preferences",j.optJSONObject("preferences"));sources();});}
+        else if(request==21){
+            ByteArrayOutputStream out=new ByteArrayOutputStream();
+            try(InputStream in=getContentResolver().openInputStream(data.getData())){
+                byte[] bytes=new byte[4096];int n;while((n=in.read(bytes))!=-1){if(out.size()+n>2*1024*1024)throw new IOException("配置超过 2 MB");out.write(bytes,0,n);}
+            }
+            JSONObject j=new JSONObject(out.toString("UTF-8"));
+            if(ConfigBackup.FORMAT.equals(j.optString("format"))){
+                ConfigBackup.Validated config=ConfigBackup.parse(j);
+                boolean full="full".equals(j.optString("backup"))&&(j.optJSONArray("favorites")!=null||j.optJSONArray("history")!=null);
+                Runnable sourceOnly=()->{config.apply(store);sources();};
+                if(full){
+                    UiDialog.list(this,"选择恢复范围",new String[]{"仅恢复配置（保留收藏与记录）","完整恢复（覆盖收藏、记录及续播）"},0,n->{
+                        if(n==0)UiDialog.confirm(this,"恢复配置？","将替换片源、订阅与偏好，保留本机收藏和记录。","取消","恢复",sourceOnly);
+                        else UiDialog.confirm(this,"完整恢复备份？","本机收藏、观看记录及续播进度将被备份中的数据替换。","取消","覆盖恢复",()->{config.apply(store);store.restoreViewingData(j.optJSONArray("favorites"),j.optJSONArray("history"),j.optJSONObject("positions"));sources();});
+                    });
+                }else UiDialog.confirm(this,"恢复配置？","将替换片源、订阅与偏好，保留本机收藏和记录。","取消","恢复",sourceOnly);
+                return;
+            }
+            JSONArray imported=new JSONArray();appendSources(imported,j.optJSONArray("sources"),"vod");appendSources(imported,j.optJSONArray("liveSources"),"live");
+            JSONObject settings=j.optJSONObject("settings"),desktop=j.optJSONObject("data");
+            if(desktop!=null&&desktop.optString("libretv-settings").length()>0){JSONObject wrapped=new JSONObject(desktop.optString("libretv-settings"));settings=wrapped.optJSONObject("state");}
+            if(settings!=null){appendSources(imported,settings.optJSONArray("customAPIs"),"vod");appendSources(imported,settings.optJSONArray("liveSubscriptions"),"live");}
+            if(imported.length()==0)throw new IOException("配置中没有有效的源");
+            Runnable sourceOnly=()->{synchronized(SOURCES_LOCK){store.put("sources",imported);}sources();};
+            if(j.optInt("version")==1&&(j.optJSONArray("favorites")!=null||j.optJSONArray("history")!=null)){
+                UiDialog.list(this,"选择旧版备份恢复范围",new String[]{"仅导入片源（保留收藏与记录）","完整恢复（覆盖收藏、记录及续播）"},0,n->{
+                    if(n==0)UiDialog.confirm(this,"导入 "+imported.length()+" 个源？","将替换片源，本机收藏与记录不受影响。","取消","导入",sourceOnly);
+                    else UiDialog.confirm(this,"完整恢复旧版备份？","本机收藏、观看记录及续播进度将被备份中的数据替换。","取消","覆盖恢复",()->{
+                        synchronized(SOURCES_LOCK){store.put("sources",imported);if(j.optJSONObject("preferences")!=null)store.putObject("preferences",j.optJSONObject("preferences"));}
+                        store.restoreViewingData(j.optJSONArray("favorites"),j.optJSONArray("history"),j.optJSONObject("positions"));sources();
+                    });
+                });
+            }else UiDialog.confirm(this,"导入 "+imported.length()+" 个源？","将替换片源，本机收藏与记录不受影响。","取消","导入",sourceOnly);
+        }
     }catch(Exception e){Ui.message(this,"操作失败："+error(e));}}
     private void appendSources(JSONArray out,JSONArray sources,String fallback)throws JSONException{if(sources==null)return;for(int n=0;n<sources.length();n++){JSONObject s=sources.optJSONObject(n);if(s==null||Catalog.httpUrl(s.optString("url"),null)==null)continue;String type=s.optString("type",fallback);out.put(new JSONObject().put("name",s.optString("name","导入的源")).put("url",s.optString("url")).put("type",type.equals("live")?"live":"vod").put("enabled",s.optBoolean("enabled",true)));}}
     private void about(){LinearLayout body=Ui.column(this);body.addView(Ui.label(this,"静观 TV · 非官方 LibreTV 客户端\n手机触屏 / Android TV 遥控器通用\n最低 Android 5.0，Android 8.0 及以上自动使用系统证书库\n\n支持 HTTP/HTTPS M3U、Apple CMS JSON 和原生 HLS/MP4 播放。量子、非凡、光速等网页分享线路会在播放前自动解析成 m3u8 直链；不支持 Spider 引擎。\n\n在线订阅：可在「源管理 → 订阅」里填写清单地址，启动时与按设定周期（默认每 6 小时，也可设为仅手动）自动同步，改源无需重装。\n\n首页推荐栏目：在「我的 → 首页推荐栏目」里可自定义栏目名称、类型（电影/剧集）与豆瓣标签，最多 20 栏。\n\nTVBox 导出：在「源管理 → 导入导出 → 导出为 TVBox 订阅」可把已启用的源导出成 TVBox 可用的 JSON 订阅。\n\n上游：LibreSpark/LibreTV\n许可：AGPL-3.0-or-later\n原生 Android 端：2026-10-25\n本软件按原样提供，不作担保。源码和许可可在仓库查看。",14,Ui.MUTED));
@@ -1970,7 +1954,7 @@ public final class MainActivity extends Activity {
         if(LibreTvApplication.noteTouch(this,ev)&&searchTip!=null)syncSearchTip();
         return super.dispatchTouchEvent(ev);
     }
-    @Override protected void onResume(){super.onResume();if(store==null)return;channelHealth=store.object("channel-health");
+    @Override protected void onResume(){super.onResume();foreground=true;if(store==null)return;subscriptionTimer.removeCallbacks(subscriptionTick);subscriptionTimer.post(subscriptionTick);channelHealth=store.object("channel-health");
         // 这些页面会因为数据变化（收藏、源状态）需要重建；重建后由快照把滚动位置和焦点还原回去
         if(page.equals("favorites")||page.equals("history"))saved(page);else if(page.equals("sources"))sources();else if(page.equals("subs"))subscriptions();else if(page.equals("my"))mine();else if(page.equals("live"))filter();}
     private void restorePage(Bundle saved){if(saved==null){home();return;}String next=saved.getString("page","home");String term=saved.getString("query","");if(next.equals("vod")){vod();query.setText(term);if(!term.isEmpty())searchVod();}else if(next.equals("live")){restoreLiveIndex=saved.getInt("liveSource",0);restoreGroup=saved.getString("group","");live();query.setText(term);}else if(next.equals("sources"))sources();else if(next.equals("subs"))subscriptions();else if(next.equals("my"))mine();else if(next.equals("history")||next.equals("favorites"))saved(next);else if(next.startsWith("catalog"))browse(saved.getString("catalogType","movie"),saved.getString("catalogTag","热门"));else home();}
@@ -1986,7 +1970,7 @@ public final class MainActivity extends Activity {
         if(!page.equals("home")){goTo("home");return;}
         UiDialog.confirm(this,"退出 静观 TV？","退出后将停止记录播放进度，正在播放的内容会中断。","继续浏览","退出应用",this::finish,true);
     }
-    @Override protected void onPause(){hideSearchQr();stopConfigServer();super.onPause();}
+    @Override protected void onPause(){foreground=false;subscriptionTimer.removeCallbacks(subscriptionTick);hideSearchQr();stopConfigServer();super.onPause();}
     @Override protected void onDestroy(){
         stopConfigServer();
         generation++;

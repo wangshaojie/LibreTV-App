@@ -86,8 +86,8 @@ public final class Catalog {
         JSONObject v=list.getJSONObject(0);String[] groups=v.optString("vod_play_url").split("\\$\\$\\$");String[] names=v.optString("vod_play_from").split("\\$\\$\\$");
         LinkedHashMap<String,List<Item>> result=new LinkedHashMap<>();
         for(int g=0;g<groups.length;g++){List<Item> items=new ArrayList<>();for(String ep:groups[g].split("#")){int split=ep.indexOf('$');String u=httpUrl(split>=0?ep.substring(split+1):ep,null);if(u==null)continue;Item i=new Item();i.title=v.optString("vod_name")+" · "+(split>=0?ep.substring(0,split):"正片");i.url=u;
-                // 没有媒体扩展名的地址基本都是「网页分享页」（量子 / 非凡 / 光速 / 极速 …），
-                // 播放前由 ShareResolver 解析成 m3u8；这里只做标记，不在这里发网络请求 ——
+                // 没有媒体扩展名的地址可能是网页分享页或直连流（量子 / 非凡 / 光速 / 极速 …），
+                // 原生直连失败后由 ShareResolver 尝试解析成 m3u8；这里只做标记，不在这里发网络请求 ——
                 // 一次要取几百集，逐集解析会把详情页拖死。
                 i.webpage=!ShareResolver.isMedia(u);i.poster=v.optString("vod_pic");i.summary=v.optString("vod_content");i.year=v.optString("vod_year");i.vodId=v.optString("vod_id");i.source=source;i.sourceName=sourceName;items.add(i);if(items.size()==500)break;}if(!items.isEmpty())result.put((g<names.length&&!names[g].isEmpty()?names[g]:"线路 "+(g+1)),items);}
         if(result.isEmpty())throw new JSONException("此源没有可播放的地址（连网页分享页也没取到）");

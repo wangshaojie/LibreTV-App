@@ -20,7 +20,7 @@ import java.util.*;
 public final class Subscriptions {
     /** 订阅地址列表：JSONArray，元素为 { url, name, updatedAt, count, error } */
     static final String KEY="subs";
-    /** 上次成功同步的时间戳 */
+    /** 上次批量同步尝试的时间戳 */
     static final String SYNCED="subs-synced-at";
     /** 用户手动删掉的订阅源，按「类型:地址」记录，之后不再自动加回 */
     static final String DISMISSED="subs-dismissed";
@@ -32,7 +32,39 @@ public final class Subscriptions {
     public static final int[] REFRESH_HOURS={1,3,6,12,24};
     public static final int DEFAULT_REFRESH_HOURS=6;
 
+    static final Object LOCK = new Object();
     private Subscriptions(){}
+    /** Explicit manual, official and all subscription origins are independent. */
+    static Set<String> owners(JSONObject source){
+        Set<String> result=new LinkedHashSet<>();
+        JSONArray list=source.optJSONArray("subscriptions");
+        if(list!=null)for(int n=0;n<list.length();n++){String url=list.optString(n);if(!url.isEmpty())result.add(url);}
+        String legacy=source.optString("sub");if(!legacy.isEmpty())result.add(legacy);
+        return result;
+    }
+    static boolean manual(JSONObject source){return source.optBoolean("manual",owners(source).isEmpty()&&!source.optBoolean("official",false));}
+    static boolean ownedBy(JSONObject source,String url){return owners(source).contains(url);}
+    private static void setOwners(JSONObject source,Set<String> owners)throws JSONException{
+        // Make origin explicit before changing the owner collection.
+        boolean manual=manual(source);source.put("manual",manual);
+        source.remove("sub");source.put("subscriptions",new JSONArray(owners));
+    }
+    static JSONArray withoutSubscription(JSONArray sources,String url)throws JSONException{
+        JSONArray keep=new JSONArray();
+        for(int n=0;n<sources.length();n++){
+            JSONObject source=sources.optJSONObject(n);if(source==null)continue;
+            Set<String> owners=owners(source);
+            if(owners.remove(url)){
+                setOwners(source,owners);
+                if(owners.isEmpty()&&!manual(source)&&!source.optBoolean("official",false))continue;
+            }
+            keep.put(source);
+        }
+        return keep;
+    }
+    static boolean isManaged(JSONObject source){return !owners(source).isEmpty();}
+    static String sourceKey(JSONObject source){return typeKey(source.optString("type"),source.optString("url"));}
+
 
     // ================= 订阅列表 =================
 
@@ -55,37 +87,41 @@ public final class Subscriptions {
                 if(candidate!=null&&url.equals(candidate.optString("url"))){entry=candidate;break;}
             }
             if(entry==null)entry=new JSONObject();
-            try{entry.put("url",url);}catch(Exception ignored){}
+            try{entry.put("url",url);if(entry.optString("id").isEmpty())entry.put("id",UUID.randomUUID().toString());}catch(Exception ignored){}
             array.put(entry);
         }
         store.put(KEY,array);
     }
-    public static void add(Store store,String url){List<String> list=urls(store);if(!list.contains(url)){list.add(url);save(store,list);}}
-    /** 删除一个订阅，并把它带进来的源一起删掉（订阅没了，这些源就不该继续留着）。 */
+    public static void add(Store store,String url){synchronized(LOCK){List<String> list=urls(store);if(!list.contains(url)){list.add(url);save(store,list);}}}
     public static void remove(Store store,String url){
-        List<String> list=urls(store);list.remove(url);save(store,list);
-        JSONArray sources=store.array("sources"),keep=new JSONArray();
-        for(int n=0;n<sources.length();n++){
-            JSONObject source=sources.optJSONObject(n);
-            if(source==null)continue;
-            if(url.equals(source.optString("sub")))continue;
-            keep.put(source);
+        synchronized(LOCK){
+            List<String> list=urls(store);list.remove(url);
+            try{
+                JSONArray keep=withoutSubscription(store.array("sources"),url);
+                save(store,list);store.put("sources",keep);
+            }catch(JSONException e){throw new IllegalStateException(e);}
         }
-        store.put("sources",keep);
     }
-    /** 记录某个订阅源的上次同步结果，用于在列表里显示「上次更新 / 几个源 / 失败原因」。 */
+    static String activeId(Store store,String url){
+        synchronized(LOCK){
+            List<String> urls=urls(store);if(!urls.contains(url))return "";
+            JSONObject entry=info(store,url);
+            if(entry.optString("id").isEmpty()){save(store,urls);entry=info(store,url);}
+            return entry.optString("id");
+        }
+    }
     public static void record(Store store,String url,long at,int count,String error){
-        JSONArray array=store.array(KEY);boolean found=false;
-        for(int n=0;n<array.length();n++){
-            JSONObject entry=array.optJSONObject(n);
-            if(entry==null||!url.equals(entry.optString("url")))continue;
-            try{entry.put("updatedAt",at).put("count",count).put("error",error==null?"":error);}catch(Exception ignored){}
-            found=true;
+        synchronized(LOCK){
+            JSONArray array=store.array(KEY);boolean found=false;
+            for(int n=0;n<array.length();n++){
+                JSONObject entry=array.optJSONObject(n);
+                if(entry==null||!url.equals(entry.optString("url")))continue;
+                try{entry.put("updatedAt",at).put("count",count).put("error",error==null?"":error);}catch(Exception ignored){}
+                found=true;
+            }
+            // A fetch completing after removal must not resurrect an entry.
+            if(found)store.put(KEY,array);
         }
-        if(!found){
-            try{array.put(new JSONObject().put("url",url).put("updatedAt",at).put("count",count).put("error",error==null?"":error));}catch(Exception ignored){}
-        }
-        store.put(KEY,array);
     }
     /** 取某个订阅的展示信息。 */
     public static JSONObject info(Store store,String url){
@@ -109,7 +145,7 @@ public final class Subscriptions {
     }
     /** 周期文案：用于订阅页按钮与说明文字 */
     public static String refreshLabel(int hours){return hours<=0?"仅手动更新":"每 "+hours+" 小时";}
-    public static String refreshNote(int hours){return hours<=0?"不自动更新，点「立即全部更新」时才拉取":"启动时和每 "+hours+" 小时自动拉取合并";}
+    public static String refreshNote(int hours){return hours<=0?"不自动更新，点「立即全部更新」时才拉取":"应用前台按每 "+hours+" 小时自动拉取合并";}
     /** 按用户设置的周期判断该不该自动同步；仅手动模式（0）永远返回 false */
     public static boolean due(Store store,long now){
         int hours=refreshHours(store);
@@ -135,21 +171,23 @@ public final class Subscriptions {
         if(text==null||text.trim().isEmpty())throw new Exception("订阅内容为空");
         String body=text.trim();
         if(body.startsWith("\uFEFF"))body=body.substring(1);
-        List<JSONObject> out=new ArrayList<>();
+        List<JSONObject> out=new ArrayList<>();boolean explicitlyEmpty=false;
         if(body.startsWith("[")){
-            collect(out,new JSONArray(body),"vod");
+            JSONArray array=new JSONArray(body);explicitlyEmpty=array.length()==0;collect(out,array,"vod");
         }else{
             JSONObject root=new JSONObject(body);
             if(root.has("urls"))throw new Exception("这是 TVBox 多仓配置（urls），不支持：请在仓库里选一个站点配置，填它的单仓 JSON");
             if(root.has("sites")||root.has("lives")){
-                collectSites(out,root.optJSONArray("sites"));
-                collectLives(out,root.optJSONArray("lives"));
+                JSONArray sites=root.optJSONArray("sites"),lives=root.optJSONArray("lives");
+                explicitlyEmpty=(sites!=null||lives!=null)&&(sites==null||sites.length()==0)&&(lives==null||lives.length()==0);
+                collectSites(out,sites);collectLives(out,lives);
             }else{
-                collect(out,root.optJSONArray("sources"),"vod");
-                collect(out,root.optJSONArray("liveSources"),"live");
+                JSONArray vod=root.optJSONArray("sources"),live=root.optJSONArray("liveSources");
+                explicitlyEmpty=(vod!=null||live!=null)&&(vod==null||vod.length()==0)&&(live==null||live.length()==0);
+                collect(out,vod,"vod");collect(out,live,"live");
             }
         }
-        if(out.isEmpty())throw new Exception("清单里没有可用的源（网页解析站点和 spider 站点无法在本应用里播放）");
+        if(out.isEmpty()&&!explicitlyEmpty)throw new Exception("清单里没有可用的源（网页解析站点和 spider 站点无法在本应用里播放）");
         return out;
     }
     /** LibreTV 的 sources / liveSources：{name,url}。 */
@@ -163,7 +201,7 @@ public final class Subscriptions {
             if(url==null)continue;
             // 点播地址去掉尾部斜杠：同一接口写成 /vod 和 /vod/ 是同一个源，不该算两条
             if("vod".equals(type))url=key(url);
-            if(!seen.add(type+":"+key(url)))continue;
+            if(!seen.add(typeKey(type,url)))continue;
             out.add(new JSONObject().put("type",type).put("name",name(entry,type)).put("url",url));
         }
     }
@@ -191,7 +229,7 @@ public final class Subscriptions {
             if(live==null)continue;
             String url=clean(live.optString("url"));
             if(url==null||!url.toLowerCase(Locale.ROOT).contains(".m3u"))continue;
-            if(!seen.add("live:"+key(url)))continue;
+            if(!seen.add(typeKey("live",url)))continue;
             out.add(new JSONObject().put("type","live").put("name",name(live,"live")).put("url",url));
         }
     }
@@ -235,44 +273,38 @@ public final class Subscriptions {
     public static Result merge(JSONArray local,List<JSONObject> incoming,Set<String> dismissed,String sub)throws JSONException{
         Result result=new Result();
         Set<String> wanted=new HashSet<>();
-        for(JSONObject source:incoming)wanted.add(typeKey(source.optString("type"),source.optString("url")));
+        for(JSONObject source:incoming)wanted.add(sourceKey(source));
         Map<String,JSONObject> byKey=new LinkedHashMap<>();
-        for(int n=0;n<local.length();n++){
-            JSONObject source=local.optJSONObject(n);
-            if(source!=null)byKey.put(typeKey(source.optString("type"),source.optString("url")),source);
-        }
-        // 先删：只删「确实属于这个订阅」的，用户自己加的源不动
         JSONArray kept=new JSONArray();
         for(int n=0;n<local.length();n++){
-            JSONObject source=local.optJSONObject(n);
-            if(source==null)continue;
-            boolean mine=sub.equals(source.optString("sub"));
-            if(mine&&!wanted.contains(typeKey(source.optString("type"),source.optString("url")))){
-                result.removed++;continue;
+            JSONObject source=local.optJSONObject(n);if(source==null)continue;
+            String id=sourceKey(source);
+            Set<String> owners=owners(source);
+            if(owners.contains(sub)&&(!wanted.contains(id)||dismissed.contains(id))){
+                owners.remove(sub);setOwners(source,owners);
+                if(owners.isEmpty()&&!manual(source)&&!source.optBoolean("official",false)){result.removed++;continue;}
             }
-            kept.put(source);
+            kept.put(source);byKey.put(id,source);
         }
         for(JSONObject source:incoming){
-            String url=source.optString("url");String type=source.optString("type");
-            String id=typeKey(type,url);
+            String id=sourceKey(source);
             if(dismissed.contains(id)){result.skipped++;continue;}
             JSONObject existing=byKey.get(id);
             if(existing==null){
-                JSONObject added=new JSONObject(source.toString());
-                added.put("enabled",true).put("sub",sub);
-                kept.put(added);byKey.put(id,added);
-                result.added++;
+                JSONObject added=new JSONObject(source.toString()).put("enabled",true).put("manual",false);
+                setOwners(added,Collections.singleton(sub));
+                kept.put(added);byKey.put(id,added);result.added++;
             }else{
-                // 用户手动加的同名源不接管，只补名字
-                String incomingName=source.optString("name");
-                if(!incomingName.isEmpty()&&!incomingName.equals(existing.optString("name"))){
-                    existing.put("name",incomingName);result.updated++;
+                Set<String> owners=owners(existing);
+                // Never overwrite a user-owned name or the enabled state.
+                if(!manual(existing)&&!existing.optBoolean("official",false)){
+                    String name=source.optString("name");
+                    if(!name.isEmpty()&&!name.equals(existing.optString("name"))){existing.put("name",name);result.updated++;}
                 }
-                if(existing.optString("sub").isEmpty())existing.put("sub",sub);
+                owners.add(sub);setOwners(existing,owners);
             }
         }
         result.total=kept.length();
-        // 就地替换内容，调用方只需 store.put("sources", local)
         while(local.length()>0)local.remove(local.length()-1);
         for(int n=0;n<kept.length();n++)local.put(kept.optJSONObject(n));
         return result;
