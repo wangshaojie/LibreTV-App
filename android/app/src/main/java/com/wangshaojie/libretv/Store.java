@@ -6,6 +6,17 @@ import java.io.*;
 
 public final class Store {
     private final SharedPreferences prefs;
+    // Device-local playback comfort preference, intentionally outside source
+    // configuration exports/restores and viewing history restoration.
+    static final String VOD_PLAYBACK_SPEED="vod-playback-speed";
+
+    float vodPlaybackSpeed(){
+        try{return PlaybackSpeed.normalize(prefs.getFloat(VOD_PLAYBACK_SPEED,PlaybackSpeed.DEFAULT));}
+        catch(ClassCastException malformed){return PlaybackSpeed.DEFAULT;}
+    }
+    void setVodPlaybackSpeed(float speed){
+        prefs.edit().putFloat(VOD_PLAYBACK_SPEED,PlaybackSpeed.normalize(speed)).apply();
+    }
     public Store(Context context){
         this(context.getSharedPreferences("libretv",Context.MODE_PRIVATE),context);
     }

@@ -130,7 +130,7 @@ public final class DetailActivity extends Activity {
     }catch(Exception e){runOnUiThread(()->{if(token!=generation||isFinishing()||isDestroyed())return;state.setText("暂未获取到可播放线路："+e.getMessage());episodeBox.addView(Ui.outline(this,"重新加载",this::load));});}});}
     /** 这条线路是不是网页分享页（播放时才会解析成 m3u8），用于在线路名后面标「网页」。 */
     private static boolean webpageRoute(List<Catalog.Item> episodes){return episodes!=null&&!episodes.isEmpty()&&episodes.get(0).webpage;}
-    private void play(int at){for(Catalog.Item episode:selected){episode.source=item.source;episode.sourceName=item.sourceName;episode.poster=item.poster;if(episode.vodId.isEmpty())episode.vodId=item.vodId;}Playback.open(this,selected,at);}
+    private void play(int at){for(Catalog.Item episode:selected){episode.source=item.source;episode.sourceName=item.sourceName;episode.poster=item.poster;if(episode.vodId.isEmpty())episode.vodId=item.vodId;if(episode.year.trim().isEmpty()||"null".equalsIgnoreCase(episode.year))episode.year=item.year;}Playback.open(this,selected,at);}
     private void renderEpisodes(LinearLayout episodes,int limit){
         int keep=scroll!=null?scroll.getScrollY():0;
         episodes.removeAllViews();if(selected.isEmpty())return;

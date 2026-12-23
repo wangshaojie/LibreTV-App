@@ -47,7 +47,26 @@ public final class PlayerActivity extends Activity {
     private int playbackGeneration;
     private boolean playbackStarted, triedResolution;
     private Catalog.Item boundItem;
-    private FrameLayout root;private LinearLayout titleBar,panel;private TextView title,status,osd,clock;private SeekBar seek;private Button playButton,prevButton,nextButton;
+    private String boundMediaId="",boundPlaybackUrl="";
+    private ShareResolver.Result boundResolution;
+    private int mediaSerial;
+    private ExecutorService routeWorker;
+    private Probe.Session routeSession;
+    private Future<?> routeTask;
+    private Dialog routeDialog;
+    private int routeGeneration;
+    private SwitchTrial trial;
+    private String statePlaylistFile;
+    private static final long ROUTE_LOOKUP_MS=20000,SWITCH_TRIAL_MS=45000;
+    private final Runnable lookupTimeout=()->{if(routeTask!=null){cancelRouteLookup();Ui.toast(this,"切源查询超时，保留当前线路");scheduleHidePanel();}};
+    private final Runnable trialTimeout=()->{if(trial!=null)rollbackSwitch("目标线路连接超时");};
+    private static final class SwitchTrial {
+        List<Catalog.Item> oldItems;int oldIndex;
+        long oldPosition,oldDuration;boolean oldSeekable,oldAutoplay;
+        Catalog.Item target;String oldPlaybackUrl;ShareResolver.Result oldResolution;
+        boolean rendered,seekDecided,restarted;long seekPosition;
+    }
+    private FrameLayout root;private LinearLayout titleBar,panel;private TextView title,status,osd,clock;private SeekBar seek;private Button playButton,prevButton,nextButton,speedButton;
     // 电视端的两行控制区：上行是进度条，下行是按钮。
     // 焦点要在两行之间搬，API 21 上没有 View.setNextFocusUp/Down（那是 API 26 才有的），
     // 所以自己在 dispatchKeyEvent 里搬。
@@ -61,7 +80,6 @@ public final class PlayerActivity extends Activity {
     // 「按重试」或「点换线路」，所以这两个键必须真的在面板上，不能只在文案里提。
     private Button retryButton,lineButton;
     private long resume;private boolean autoplay=true;private boolean panelOn,titleOn,osdOn,locked,dragging;
-    private float playbackSpeed=1f;
     // 手机端全屏态：横屏 + 收起控制面板与标题栏，只剩画面。
     // 电视端恒为 false —— 电视本来就是横屏全屏，没有切换的必要。
     private boolean fullscreen;
@@ -88,8 +106,15 @@ public final class PlayerActivity extends Activity {
     private float touchDownX,touchDownY;private long touchDownAt;private boolean scrubbing;private long scrubBase;
 
     @Override public void onCreate(Bundle b){super.onCreate(b);LibreTvApplication.scene="player";store=new Store(this);if(Ui.tv(this))setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
-        try{String file=getIntent().getStringExtra("playlistFile");JSONArray a=new JSONArray(file==null?getIntent().getStringExtra("items"):Playback.read(this,file));for(int n=0;n<a.length();n++)items.add(Catalog.Item.from(a.getJSONObject(n)));index=Math.max(0,Math.min(items.size()-1,getIntent().getIntExtra("index",0)));if(items.isEmpty())throw new Exception();}catch(Exception e){finish();return;}
-        resume=store.position(items.get(index).url);build();setContentView(root);immersive();
+        try{
+            statePlaylistFile=b==null?null:b.getString("statePlaylistFile");
+            String file=statePlaylistFile==null?getIntent().getStringExtra("playlistFile"):statePlaylistFile;
+            JSONArray a=new JSONArray(file==null?getIntent().getStringExtra("items"):Playback.read(this,file));
+            for(int n=0;n<a.length();n++)items.add(Catalog.Item.from(a.getJSONObject(n)));
+            index=Math.max(0,Math.min(items.size()-1,b==null?getIntent().getIntExtra("index",0):b.getInt("stateIndex",getIntent().getIntExtra("index",0))));
+            if(items.isEmpty())throw new Exception();
+        }catch(Exception e){finish();return;}
+        resume=b==null?store.position(items.get(index).url):b.getLong("stateResume",store.position(items.get(index).url));autoplay=b==null||b.getBoolean("stateAutoplay",true);build();setContentView(root);immersive();
         // 缓冲提示靠轮询播放状态（这台设备上的 media3 不派发加载态回调）
         ui.postDelayed(bufferWatch,400);
     }
@@ -181,8 +206,9 @@ public final class PlayerActivity extends Activity {
         titleBack=darkIcon("back","返回上一页",this::finish);bar.addView(titleBack);
         title=Ui.text(this,"",Ui.tv(this)?17:15);title.setTextColor(0xF2F5F5F7);title.setSingleLine(true);title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         // 胶囊宽度是自适应的，标题必须自己封顶，否则长片名会把胶囊拉成一条横幅
-        title.setMaxWidth(Ui.dp(this,Ui.tv(this)?520:240));
+        title.setMaxWidth(Ui.dp(this,Ui.tv(this)?520:Math.max(64,Math.min(200,getResources().getConfiguration().screenWidthDp-190))));
         LinearLayout.LayoutParams titleLp=new LinearLayout.LayoutParams(-2,-2);titleLp.setMargins(Ui.dp(this,8),0,0,0);bar.addView(title,titleLp);
+        if(!Ui.tv(this)){lineButton=routeButton();bar.addView(lineButton);updateLineButton(false);}
         return bar;
     }
 
@@ -215,7 +241,7 @@ public final class PlayerActivity extends Activity {
         LinearLayout bar=new LinearLayout(this);bar.setOrientation(LinearLayout.HORIZONTAL);bar.setGravity(Gravity.CENTER_VERTICAL);
         clock=Ui.text(this,"00:00",12);clock.setTextColor(0xB3EDEFF1);bar.addView(clock);
         seek=new SeekBar(this);seek.setMax(10000);seek.setProgressDrawable(progressDrawable());seek.setThumb(thumbDrawable());seek.setKeyProgressIncrement(100);
-        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){@Override public void onProgressChanged(SeekBar sb,int value,boolean fromUser){if(fromUser)clock.setText(fmt(toMs(value)));}@Override public void onStartTrackingTouch(SeekBar sb){dragging=true;}@Override public void onStopTrackingTouch(SeekBar sb){dragging=false;if(player!=null&&durationMs>0)player.seekTo(toMs(sb.getProgress()));}});
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){@Override public void onProgressChanged(SeekBar sb,int value,boolean fromUser){if(fromUser)clock.setText(fmt(toMs(value)));}@Override public void onStartTrackingTouch(SeekBar sb){dragging=true;}@Override public void onStopTrackingTouch(SeekBar sb){dragging=false;if(trial==null&&player!=null&&durationMs>0)player.seekTo(toMs(sb.getProgress()));}});
         LinearLayout.LayoutParams seekLp=new LinearLayout.LayoutParams(0,Ui.dp(this,34),1);seekLp.setMargins(Ui.dp(this,8),0,Ui.dp(this,8),0);bar.addView(seek,seekLp);
         TextView total=Ui.text(this,"00:00",12);total.setTextColor(0x99EDEFF1);bar.addView(total);total.setTag("total");
         box.addView(bar);
@@ -229,28 +255,34 @@ public final class PlayerActivity extends Activity {
         playButton=darkIcon("play","播放",this::togglePlay,42);
         icons.addView(playButton);
         icons.addView(darkIcon("list","选集",this::pickEpisode,42));
-        icons.addView(darkIcon("speed","倍速",this::pickSpeed,42));
+        icons.addView(speedControl(42));
         icons.addView(darkIcon("aspect","画面比例",this::pickRatio,42));
         icons.addView(darkIcon("star","收藏",this::toggleFavorite,42));
         icons.addView(darkIcon("fullscreen","全屏",this::toggleFullscreen,42));
-        addErrorActions(icons);
         box.addView(icons);
+        addErrorActions(box);
     }
 
-    /**
-     * 挂上「重试」「换线路」两个键，默认隐藏，出错时才显示。
-     *
-     * 换线路 = 退回详情页（finish），那里可以换一条线路；
-     * 重试 = 重新连接当前这条流。
-     */
+    /** A dedicated, labelled switch action is available even during successful VOD. */
+    private Button routeButton(){
+        Button b=darkIcon("swap","切源 / 线路",this::pickRoute,46);
+        b.setTextColor(0xFFF2F4F3);b.setTextSize(12);b.setPadding(Ui.dp(this,4),0,Ui.dp(this,4),0);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Ui.dp(this,82),Ui.dp(this,46));
+        lp.setMargins(Ui.dp(this,3),Ui.dp(this,3),Ui.dp(this,3),Ui.dp(this,3));b.setLayoutParams(lp);
+        return b;
+    }
     private void addErrorActions(LinearLayout row){
         retryButton=darkIcon("retry","重试",this::prepare);retryButton.setVisibility(View.GONE);row.addView(retryButton);
-        lineButton=darkIcon("swap","换线路",this::finish);lineButton.setVisibility(View.GONE);row.addView(lineButton);
+        if(Ui.tv(this)){lineButton=routeButton();row.addView(lineButton);updateLineButton(false);}
     }
-    /** 出错时显示两个动作键。 */
-    private void showErrorActions(){if(retryButton!=null)retryButton.setVisibility(View.VISIBLE);if(lineButton!=null)lineButton.setVisibility(View.VISIBLE);}
-    /** 重新连接 / 播放正常时收起它们。 */
-    private void hideErrorActions(){if(retryButton!=null)retryButton.setVisibility(View.GONE);if(lineButton!=null)lineButton.setVisibility(View.GONE);}
+    private void updateLineButton(boolean error){
+        if(lineButton==null)return;
+        String label=trial!=null?"取消":live()?"换线路":"切源";
+        lineButton.setText(label);lineButton.setContentDescription(trial!=null?"取消切源":live()?"换线路":"切源 / 线路");
+        lineButton.setVisibility(!live()||error?View.VISIBLE:View.GONE);
+    }
+    private void showErrorActions(){if(retryButton!=null)retryButton.setVisibility(View.VISIBLE);updateLineButton(true);}
+    private void hideErrorActions(){if(retryButton!=null)retryButton.setVisibility(View.GONE);updateLineButton(false);}
 
     /**
      * 电视端控制区：两行。
@@ -274,7 +306,7 @@ public final class PlayerActivity extends Activity {
         clock=Ui.text(this,"00:00",12);clock.setTextColor(0xB3EDEFF1);
         LinearLayout.LayoutParams clockLp=new LinearLayout.LayoutParams(-2,-2);clockLp.setMargins(0,0,Ui.dp(this,8),0);prog.addView(clock,clockLp);
         seek=new SeekBar(this);seek.setMax(10000);seek.setProgressDrawable(progressDrawable());seek.setThumb(thumbDrawable());seek.setKeyProgressIncrement(100);
-        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){@Override public void onProgressChanged(SeekBar sb,int value,boolean fromUser){if(fromUser)clock.setText(fmt(toMs(value)));}@Override public void onStartTrackingTouch(SeekBar sb){dragging=true;}@Override public void onStopTrackingTouch(SeekBar sb){dragging=false;if(player!=null&&durationMs>0)player.seekTo(toMs(sb.getProgress()));}});
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){@Override public void onProgressChanged(SeekBar sb,int value,boolean fromUser){if(fromUser)clock.setText(fmt(toMs(value)));}@Override public void onStartTrackingTouch(SeekBar sb){dragging=true;}@Override public void onStopTrackingTouch(SeekBar sb){dragging=false;if(trial==null&&player!=null&&durationMs>0)player.seekTo(toMs(sb.getProgress()));}});
         // 进度条在电视上要能拿到焦点（否则遥控器根本没地方调进度）。
         // 电视可能仍处于 touch mode，focusableInTouchMode 不开的话
         // requestFocus 会静默失败 —— 焦点根本搬不过来。
@@ -301,7 +333,7 @@ public final class PlayerActivity extends Activity {
 
         // 右侧功能键：只留电视上真正常用的（选集 / 倍速 / 画面 / 收藏），其余收进「更多」弹层
         bar.addView(darkIcon("list","选集",this::pickEpisode));
-        bar.addView(darkIcon("speed","倍速",this::pickSpeed));
+        bar.addView(speedControl(46));
         bar.addView(darkIcon("aspect","画面比例",this::pickRatio));
         bar.addView(darkIcon("star","收藏",this::toggleFavorite));
         addErrorActions(bar);
@@ -317,8 +349,36 @@ public final class PlayerActivity extends Activity {
         }
     }
 
+    /** Keep the active speed visible in the compact control, on both phone and TV. */
+    private Button speedControl(int sizeDp){
+        speedButton=darkIcon("speed","倍速",this::pickSpeed,sizeDp);
+        // A numeric label is more useful than an unchanging speedometer icon.
+        // Keep the original dimensions so the row stays reachable on smaller phones.
+        speedButton.setCompoundDrawables(null,null,null,null);
+        speedButton.setBackgroundTintList(null);
+        speedButton.setPadding(Ui.dp(this,2),0,Ui.dp(this,2),0);
+        speedButton.setTextColor(0xFFF2F4F3);
+        speedButton.setTextSize(12);
+        speedButton.setSingleLine(true);
+        refreshSpeedControl(live());
+        return speedButton;
+    }
+
+    private void refreshSpeedControl(boolean isLive){
+        if(speedButton==null)return;
+        String label=PlaybackSpeed.label(PlaybackSpeed.forItem(store.vodPlaybackSpeed(),isLive));
+        speedButton.setText(label);
+        speedButton.setContentDescription(isLive?"直播固定 "+label:"默认点播倍速 "+label);
+    }
+
+    /** All media binding paths (first play, next episode, retry and source switch) use this policy. */
+    private void applyPlaybackSpeed(ExoPlayer target,Catalog.Item item){
+        target.setPlaybackSpeed(PlaybackSpeed.forItem(store.vodPlaybackSpeed(),item.live));
+        refreshSpeedControl(item.live);
+    }
+
     /** 收藏开关：图标点亮 + 文案反馈。 */
-    private void toggleFavorite(){if(items.isEmpty())return;store.toggleFavorite(items.get(index));Ui.toast(this,store.favorite(items.get(index))?"已收藏":"已取消收藏");}
+    private void toggleFavorite(){if(trial!=null){Ui.toast(this,"请等待切源结果");return;}if(items.isEmpty())return;store.toggleFavorite(items.get(index));Ui.toast(this,store.favorite(items.get(index))?"已收藏":"已取消收藏");}
 
     /**
      * 深底图标按钮：白色线性图标 + 直角深色底，聚焦时换成青绿实色块。
@@ -394,14 +454,25 @@ public final class PlayerActivity extends Activity {
             // 缓冲提示统一由 bufferWatch 轮询驱动（BufferHint）：
             // 这台设备上 onIsLoadingChanged / STATE_BUFFERING 回调都不一定派发，
             // 靠回调等着就永远等不到 —— 详见 BufferHint 的说明。
-            if(boundItem!=null&&state==Player.STATE_READY){connecting=false;locked=false;recoverCount=0;hideErrorActions();endBuffering();if(Ui.tv(PlayerActivity.this))setStatus("");// connecting 期间 scheduleHidePanel 会直接返回（那段时间必须留着控制区），
-            // 所以连上之后要补排一次，否则控制区会一直挂在屏幕上不自动隐藏。
-            scheduleHidePanel();}if(boundItem!=null&&state==Player.STATE_ENDED&&index+1<items.size())change(1);}
+            if(!boundMediaCurrent()||player.getPlaybackState()!=state)return;
+            if(trial!=null){
+                if(state==Player.STATE_READY)tryCommitSwitch();
+                else if(state==Player.STATE_ENDED)rollbackSwitch("目标线路未能正常播放");
+                return;
+            }
+            if(state==Player.STATE_READY){connecting=false;locked=false;recoverCount=0;hideErrorActions();endBuffering();setStatus("");scheduleHidePanel();}
+            if(state==Player.STATE_ENDED&&index+1<items.size())change(1);}
+            @Override public void onRenderedFirstFrame(){if(trial!=null&&boundMediaCurrent()&&boundItem==trial.target){trial.rendered=true;tryCommitSwitch();}}
             @Override public void onIsPlayingChanged(boolean playing){syncPlayIcon(playing);}
-            @Override public void onPlayerError(PlaybackException e){handleError(e);}});
+            @Override public void onPlayerError(PlaybackException e){if(boundMediaCurrent())handleError(e);}});
         video.setPlayer(player);return player;
     }
-    private void releasePlayer(){boundItem=null;if(player!=null){player.release();player=null;}}
+    private boolean boundMediaCurrent(){
+        if(!playbackStarted||boundItem==null||!stillCurrent(boundItem)||player==null)return false;
+        MediaItem media=player.getCurrentMediaItem();
+        return media!=null&&boundMediaId.equals(media.mediaId);
+    }
+    private void releasePlayer(){boundItem=null;boundMediaId="";boundPlaybackUrl="";boundResolution=null;if(player!=null){player.release();player=null;}}
     /** 播放 / 暂停图标跟随播放状态切换。 */
     private void syncPlayIcon(boolean playing){
         if(playButton==null)return;
@@ -410,6 +481,11 @@ public final class PlayerActivity extends Activity {
         playButton.setContentDescription(playing?"暂停":"播放");
     }
     private void prepare(){
+        cancelRouteLookup();
+        if(trial!=null){rollbackSwitch("已取消切换，重新连接原线路");return;}
+        prepareCurrent();
+    }
+    private void prepareCurrent(){
         if(items.isEmpty()||!playbackStarted)return;
         invalidateResolution();
         triedResolution=false;
@@ -427,7 +503,8 @@ public final class PlayerActivity extends Activity {
         hideErrorActions();title.setText(item.title+" · "+(index+1)+"/"+items.size());
         if(prevButton!=null)prevButton.setContentDescription(item.live?"上一台":"上一集");
         if(nextButton!=null)nextButton.setContentDescription(item.live?"下一台":"下一集");
-        setStatus("正在连接…");
+        if(!reconnecting)connecting=true;
+        setStatus(trial==null?"正在连接…":"正在试播目标线路，失败会恢复原线路…");
         // Do not forward source credentials to a different host selected by a webpage.
         Map<String,String> headers=new LinkedHashMap<>();
         if(resolved==null)headers.putAll(item.headers);
@@ -435,16 +512,25 @@ public final class PlayerActivity extends Activity {
         String ua=headers.remove("User-Agent");
         DefaultHttpDataSource.Factory http=new DefaultHttpDataSource.Factory().setUserAgent(ua==null?"LibreTV-App/1.0 Android":ua)
             .setAllowCrossProtocolRedirects(true).setConnectTimeoutMs(12000).setReadTimeoutMs(20000).setDefaultRequestProperties(headers);
-        MediaItem.Builder media=new MediaItem.Builder().setUri(playbackUrl);
+        String mediaId="libretv-"+(++mediaSerial);MediaItem.Builder media=new MediaItem.Builder().setMediaId(mediaId).setUri(playbackUrl);
         String path=playbackUrl.toLowerCase(Locale.ROOT).split("\\?")[0];
         if(resolved!=null||path.endsWith(".m3u8"))media.setMimeType(MimeTypes.APPLICATION_M3U8);
         MediaSource source=new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this,http)).createMediaSource(media.build());
         ExoPlayer p=ensurePlayer();
-        boundItem=item;
-        p.setMediaSource(source);p.prepare();if(!item.live&&resume>0)p.seekTo(resume);p.setPlayWhenReady(autoplay);
-        video.setKeepScreenOn(true);store.remember(item,resume);
+        boundItem=item;boundMediaId=mediaId;boundPlaybackUrl=playbackUrl;boundResolution=resolved;
+        // A trial must not autoplay before compatible duration/seekability and the
+        // first usable frame can be checked. Do not overwrite its viewing history.
+        SwitchTrial preparing=trial;
+        p.setPlayWhenReady(preparing==null&&autoplay);
+        applyPlaybackSpeed(p,item);
+        p.setMediaSource(source);p.prepare();
+        // A player callback can synchronously roll back while prepare() is on the
+        // stack. Do not let that obsolete invocation write candidate history.
+        if(!boundMediaId.equals(mediaId)||!stillCurrent(item))return;
+        if(preparing==null&&!item.live&&resume>0)p.seekTo(resume);
+        video.setKeepScreenOn(true);if(preparing==null)store.remember(item,resume);
         if(!Ui.tv(this))root.requestFocus();
-        if(!reconnecting){connecting=true;showPanel(false);}
+        if(!reconnecting)showPanel(false);
         logFocus("prepare");
     }
     private void resolveThenPrepare(Catalog.Item item){
@@ -452,7 +538,7 @@ public final class PlayerActivity extends Activity {
         final int request=++playbackGeneration;
         final String address=item.url;
         // Retain the player instance for old TV codec compatibility, but detach its old media.
-        boundItem=null;
+        boundItem=null;boundMediaId="";
         if(player!=null){player.stop();player.clearMediaItems();}
         setStatus("正在解析网页线路…");connecting=true;showPanel(false);
         if(resolver==null)resolver=Executors.newSingleThreadExecutor();
@@ -467,13 +553,15 @@ public final class PlayerActivity extends Activity {
                     resolveTask=null;
                     if(result.ok())prepareMedia(item,result.url,result);
                     else{
+                        if(trial!=null){rollbackSwitch("目标网页线路解析失败");return;}
                         connecting=false;
-                        setStatus("无法解析这条线路："+result.error+"。可重试或换线路。");
+                        setStatus("无法解析这条线路："+result.error+"。可重试或切源。");
                         showErrorActions();showPanel(true);endBuffering();
                     }
                 });
             });
         }catch(RejectedExecutionException e){
+            if(trial!=null){rollbackSwitch("目标线路解析已停止");return;}
             connecting=false;setStatus("解析线程已关闭，请返回后重试");showErrorActions();
         }
     }
@@ -490,6 +578,7 @@ public final class PlayerActivity extends Activity {
                 ||code==PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)){
             resolveThenPrepare(boundItem);return;
         }
+        if(trial!=null){rollbackSwitch("目标线路播放失败："+e.getErrorCodeName());return;}
         android.util.Log.w("LibreTV-Player","Playback error "+e.getErrorCodeName()+" ("+code+") live="+live()+" recoveries="+recoverCount);
         // A live stream that falls behind the sliding live window is not a real failure: the
         // stream itself is fine, the player just has to join the live edge again. Reconnect
@@ -498,10 +587,10 @@ public final class PlayerActivity extends Activity {
         if(live()&&liveRecoverable(code)&&recoverCount<3&&(lastRecoveryAt<0||SystemClock.uptimeMillis()-lastRecoveryAt>20000)){
             lastRecoveryAt=SystemClock.uptimeMillis();recoverCount++;recoverLive();return;
         }
-        if(decodeFailure(e))setStatus("本机硬件解码器无法处理这条视频（可能是清晰度过高或编码不兼容）。可按「重试」再试一次，或返回详情点「换线路」换一条线路 / 选择更低清晰度的源；若电视上所有视频都只有声音没有画面，需要重启电视。");
-        else if(code==PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED)setStatus("当前地址未识别为视频，可能是网页播放线路。点「换线路」返回详情，选择 m3u8 / MP4 线路。");
+        if(decodeFailure(e))setStatus("本机硬件解码器无法处理这条视频（可能是清晰度过高或编码不兼容）。可按「重试」再试一次，或点「切源」换一条线路 / 选择更低清晰度的源；若电视上所有视频都只有声音没有画面，需要重启电视。");
+        else if(code==PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED)setStatus("当前地址未识别为视频，可能是网页播放线路。点「切源」选择 m3u8 / MP4 线路。");
         else if(liveRecoverable(code))setStatus("直播流落后于直播窗口，可按「重试」重新接入直播；也可以点「换线路」换一个频道。");
-        else setStatus("播放失败："+e.getErrorCodeName()+"。可点「换线路」尝试其他线路，或按「重试」重新连接。");
+        else setStatus("播放失败："+e.getErrorCodeName()+"。可点「切源」尝试其他线路，或按「重试」重新连接。");
         connecting=false;showErrorActions();showPanel(true);endBuffering();
     }
     private boolean live(){return !items.isEmpty()&&items.get(index).live;}
@@ -630,7 +719,7 @@ public final class PlayerActivity extends Activity {
      */
     private void scheduleHidePanel(){
         ui.removeCallbacks(hidePanelTask);
-        if(locked||connecting||buffering)return;
+        if(locked||connecting||buffering||routeDialog!=null||trial!=null)return;
         ui.postDelayed(hidePanelTask,Ui.tv(this)?tvPanelIdleMs():PANEL_IDLE_MS);
     }
     /**
@@ -722,7 +811,7 @@ public final class PlayerActivity extends Activity {
     /** 总时长文本：跟在进度条右端的那一个。 */
     private void setTotal(long d){TextView total=findTotal();if(total!=null)total.setText(fmt(d));}
     private TextView findTotal(){if(panel==null)return null;for(int n=0;n<panel.getChildCount();n++){View child=panel.getChildAt(n);if(child instanceof LinearLayout)for(int k=0;k<((LinearLayout)child).getChildCount();k++){View v=((LinearLayout)child).getChildAt(k);if("total".equals(v.getTag()))return (TextView)v;}}return null;}
-    private void togglePlay(){endHoldSeek();if(player!=null)player.setPlayWhenReady(!player.getPlayWhenReady());}
+    private void togglePlay(){endHoldSeek();if(trial!=null){trial.oldAutoplay=!trial.oldAutoplay;showOsd(trial.oldAutoplay?"试播成功后继续播放":"试播成功后保持暂停");return;}if(player!=null)player.setPlayWhenReady(!player.getPlayWhenReady());}
 
     // ================= 手机端手势 =================
     /**
@@ -743,7 +832,7 @@ public final class PlayerActivity extends Activity {
             case MotionEvent.ACTION_MOVE:{
                 float dx=e.getX()-touchDownX,dy=e.getY()-touchDownY;
                 // 只有明显的横向拖动才当作调进度：竖向拖动多半是误触
-                if(!scrubbing&&Math.abs(dx)>Ui.dp(this,24)&&Math.abs(dx)>Math.abs(dy)*1.5f){
+                if(trial==null&&!scrubbing&&Math.abs(dx)>Ui.dp(this,24)&&Math.abs(dx)>Math.abs(dy)*1.5f){
                     scrubbing=true;scrubBase=player==null?0:player.getCurrentPosition();
                     showPanel(false);
                 }
@@ -762,7 +851,7 @@ public final class PlayerActivity extends Activity {
                     long d=player==null?0:player.getDuration();
                     long target=d>0?scrubBase+(long)((e.getX()-touchDownX)*durationScale(d)):scrubBase;
                     if(d>0)target=Math.max(0,Math.min(d,target));
-                    if(player!=null)player.seekTo(target);
+                    if(trial==null&&player!=null)player.seekTo(target);
                     showOsd(fmt(target)+" / "+fmt(d));
                     return true;
                 }
@@ -839,7 +928,7 @@ public final class PlayerActivity extends Activity {
         if(landscape&&!fullscreen){fullscreen=true;collapseChrome();}
         else if(!landscape&&fullscreen){fullscreen=false;collapseChrome();}
     }
-    private void seekBy(long ms){if(player==null)return;long d=player.getDuration(),p=player.getCurrentPosition();long t=Math.max(0,p+ms);if(d>0)t=Math.min(t,d);player.seekTo(t);showOsd((ms>0?"快进 ":"快退 ")+(Math.abs(ms)/1000)+" 秒 · "+fmt(t));}
+    private void seekBy(long ms){if(player==null||trial!=null)return;long d=player.getDuration(),p=player.getCurrentPosition();long t=Math.max(0,p+ms);if(d>0)t=Math.min(t,d);player.seekTo(t);showOsd((ms>0?"快进 ":"快退 ")+(Math.abs(ms)/1000)+" 秒 · "+fmt(t));}
     /**
      * 长按连续快进 / 快退（电视端进度条上按住左右键）。
      *
@@ -874,7 +963,7 @@ public final class PlayerActivity extends Activity {
         seekQuiet(holdDir*holdStep(held));
         if(holdDir!=0)ui.postDelayed(this,holdInterval(held));
     }};
-    private void beginHoldSeek(int dir){holdDir=dir;holdSince=SystemClock.uptimeMillis();holdTier=0;seekQuiet(dir*10000);ui.removeCallbacks(holdTask);ui.postDelayed(holdTask,200);}
+    private void beginHoldSeek(int dir){if(trial!=null)return;holdDir=dir;holdSince=SystemClock.uptimeMillis();holdTier=0;seekQuiet(dir*10000);ui.removeCallbacks(holdTask);ui.postDelayed(holdTask,200);}
     /**
      * 长按加速的档位（按住时长 → 这一跳走多少毫秒）。
      *
@@ -900,7 +989,7 @@ public final class PlayerActivity extends Activity {
     }
     /** 只 seek，不弹提示 —— 连续快进时每 200ms 弹一次提示会糊满屏幕。 */
     private void seekQuiet(long ms){
-        if(player==null)return;
+        if(player==null||trial!=null)return;
         long d=player.getDuration(),p=player.getCurrentPosition();
         long t=Math.max(0,p+ms);if(d>0)t=Math.min(t,d);
         player.seekTo(t);
@@ -911,14 +1000,183 @@ public final class PlayerActivity extends Activity {
     }
     private static String fmt(long ms){if(ms<0)return "--:--";long s=ms/1000;long h=s/3600,m=(s/60)%60,x=s%60;return h>0?String.format(Locale.getDefault(),"%d:%02d:%02d",h,m,x):String.format(Locale.getDefault(),"%02d:%02d",m,x);}
 
+    // ================= In-player source/route switch =================
+    private boolean routeSourceEnabled(String url){return SourceGraph.enabled(store.array("sources"),"vod",url);}
+    private void cancelRouteLookup(){
+        routeGeneration++;
+        ui.removeCallbacks(lookupTimeout);
+        Probe.Session session=routeSession;routeSession=null;if(session!=null)session.cancel();
+        Future<?> task=routeTask;routeTask=null;if(task!=null)task.cancel(true);
+        dismissRouteDialog();
+    }
+    private void dismissRouteDialog(){
+        Dialog dialog=routeDialog;routeDialog=null;
+        if(dialog!=null&&dialog.isShowing())dialog.dismiss();
+    }
+    private void trackRouteDialog(Dialog dialog,boolean loading){
+        routeDialog=dialog;ui.removeCallbacks(hidePanelTask);
+        if(panelVisible())showTitle();
+        dialog.setOnDismissListener(d->{
+            if(routeDialog!=dialog)return;
+            routeDialog=null;if(loading)cancelRouteLookup();scheduleHidePanel();
+        });
+    }
+    private void pickRoute(){
+        if(!playbackStarted||items.isEmpty())return;
+        if(live()){finish();return;}
+        if(trial!=null){rollbackSwitch("已取消切换");return;}
+        if(routeDialog!=null&&routeDialog.isShowing())return;
+        cancelRouteLookup();
+        final Catalog.Item original=items.get(index);
+        final int token=routeGeneration,oldCount=items.size();
+        if(RouteSwitch.showName(original).isEmpty()||(oldCount>1&&RouteSwitch.episodeName(original).isEmpty())){
+            Ui.message(this,"当前影片缺少足以安全匹配的片名或剧集信息。请返回详情选择线路。");return;
+        }
+        List<JSONObject> available=SourceGraph.enabled(store.array("sources"),"vod");
+        if(available.isEmpty()){Ui.message(this,"没有已启用的点播片源，请在源管理添加或启用片源。");return;}
+        String[] names=new String[available.size()];int currentIndex=-1;
+        for(int n=0;n<available.size();n++){
+            JSONObject source=available.get(n);boolean current=source.optString("url").equals(original.source);
+            if(current)currentIndex=n;
+            String name=source.optString("name","点播源");
+            names[n]=(n+1)+". "+name+(current?"（当前片源）":"");
+        }
+        Dialog dialog=UiDialog.list(this,"切换片源 · "+RouteSwitch.showName(original),names,currentIndex,n->{
+            JSONObject selected=available.get(n);
+            // UiDialog.list invokes OnPick before dismissing the chooser.
+            ui.post(()->{if(playbackStarted&&token==routeGeneration&&stillCurrent(original))loadRoutes(original,oldCount,selected.optString("url"),selected.optString("name","点播源"));});
+        });
+        trackRouteDialog(dialog,false);
+    }
+    private void loadRoutes(Catalog.Item original,int oldCount,String url,String name){
+        if(!playbackStarted||!stillCurrent(original)||!routeSourceEnabled(url)){Ui.toast(this,"该源已停用或当前剧集已变化");return;}
+        cancelRouteLookup();
+        int token=routeGeneration;
+        Probe.Session session=new Probe.Session();routeSession=session;
+        LinearLayout body=Ui.column(this);body.addView(Ui.label(this,"正在查询同一影片与当前剧集的线路。查询期间保留原播放，关闭即可取消。",14,Ui.MUTED));
+        Dialog progress=UiDialog.custom(this,"正在查找可切换线路",body,null,null);trackRouteDialog(progress,true);
+        if(routeWorker==null)routeWorker=Executors.newFixedThreadPool(2);
+        long deadline=System.nanoTime()+TimeUnit.MILLISECONDS.toNanos(ROUTE_LOOKUP_MS);
+        try{
+            routeTask=routeWorker.submit(()->{
+                List<RouteSwitch.Route> routes=null;String failure=null;
+                try{routes=RouteSwitch.load(original,oldCount,url,name,address->session.text(address,deadline));}
+                catch(Exception e){String message=e.getMessage();failure=message==null||message.contains("://")||message.contains("?")?"无法获取并验证该源的匹配线路":message;}
+                finally{session.cancel();}
+                final List<RouteSwitch.Route> options=routes;final String problem=failure;
+                ui.post(()->{
+                    if(!playbackStarted||token!=routeGeneration||isFinishing()||isDestroyed()||!stillCurrent(original))return;
+                    routeTask=null;routeSession=null;ui.removeCallbacks(lookupTimeout);dismissRouteDialog();
+                    if(problem!=null||options==null||options.isEmpty()||!routeSourceEnabled(url)){
+                        String error=problem==null?"该源已停用或没有匹配线路":problem;
+                        Ui.message(this,error+"。保留原播放。");scheduleHidePanel();return;
+                    }
+                    String[] labels=new String[options.size()];int checked=-1;
+                    for(int n=0;n<options.size();n++){
+                        RouteSwitch.Route option=options.get(n);Catalog.Item episode=option.item();
+                        boolean same=episode.source.equals(original.source)&&episode.url.equals(original.url);if(same)checked=n;
+                        labels[n]=option.label+(ShareResolver.isMedia(episode.url)?" · 直连":" · 待解析")+" · "+RouteSwitch.episodeName(episode)+(same?"（当前）":"");
+                    }
+                    Dialog chooser=UiDialog.list(this,"选择同一剧集线路 · "+name,labels,checked,n->
+                        ui.post(()->{if(playbackStarted&&token==routeGeneration&&stillCurrent(original))beginRouteSwitch(original,options.get(n));}));
+                    trackRouteDialog(chooser,false);
+                });
+            });
+            ui.postDelayed(lookupTimeout,ROUTE_LOOKUP_MS);
+        }catch(RejectedExecutionException e){cancelRouteLookup();Ui.message(this,"切源查询已停止，保留原播放");}
+    }
+    private void beginRouteSwitch(Catalog.Item original,RouteSwitch.Route route){
+        if(!playbackStarted||trial!=null||!stillCurrent(original)||!routeSourceEnabled(route.item().source)){
+            Ui.toast(this,"片源或当前剧集已变化，请重新选择");return;
+        }
+        if(original.source.equals(route.item().source)&&original.url.equals(route.item().url)){
+            Ui.toast(this,"已经使用该线路");scheduleHidePanel();return;
+        }
+        cancelRouteLookup();endHoldSeek();dragging=false;scrubbing=false;
+        SwitchTrial pending=new SwitchTrial();
+        pending.oldItems=new ArrayList<>(items);pending.oldIndex=index;pending.oldPosition=resume;
+        pending.oldAutoplay=autoplay;pending.oldDuration=0L;pending.oldSeekable=false;
+        if(player!=null&&boundItem==original){
+            pending.oldAutoplay=player.getPlayWhenReady();
+            long duration=player.getDuration();
+            // If the old player failed before producing any usable timeline, do not
+            // overwrite the stored position with the failed player's zero position.
+            if(duration>0){pending.oldPosition=Math.max(0L,player.getCurrentPosition());pending.oldDuration=duration;pending.oldSeekable=player.isCurrentMediaItemSeekable();}
+            pending.oldPlaybackUrl=boundPlaybackUrl;pending.oldResolution=boundResolution;
+            if(duration>0)store.remember(original,pending.oldPosition);
+        }
+        pending.target=route.item();
+        trial=pending;items=new ArrayList<>(route.playlist);index=route.index;resume=0L;autoplay=false;
+        updateLineButton(false);ui.removeCallbacks(trialTimeout);ui.postDelayed(trialTimeout,SWITCH_TRIAL_MS);
+        try{prepareCurrent();}
+        catch(Exception e){rollbackSwitch("无法准备目标线路");}
+    }
+    private void tryCommitSwitch(){
+        SwitchTrial pending=trial;
+        if(pending==null||!boundMediaCurrent()||boundItem!=pending.target||player.getPlaybackState()!=Player.STATE_READY)return;
+        if(!routeSourceEnabled(pending.target.source)){rollbackSwitch("目标片源已停用");return;}
+        if(!pending.seekDecided){
+            pending.seekPosition=RouteSwitch.compatibleResume(pending.oldPosition,pending.oldDuration,pending.oldSeekable,player.getDuration(),player.isCurrentMediaItemSeekable());
+            pending.restarted=pending.oldPosition>0&&pending.seekPosition==0;
+            pending.seekDecided=true;
+            if(pending.seekPosition>0){
+                try{player.seekTo(pending.seekPosition);}catch(Exception e){rollbackSwitch("目标线路无法定位播放进度");return;}
+                if(trial!=pending||player.getPlaybackState()!=Player.STATE_READY)return;
+            }
+        }
+        // For video require the first rendered frame, not just an HTTP response or
+        // prepared container. True audio-only VOD may commit with a selected audio track.
+        Tracks tracks=player.getCurrentTracks();
+        if(!pending.rendered&&(tracks.containsType(C.TRACK_TYPE_VIDEO)||!tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)))return;
+        trial=null;ui.removeCallbacks(trialTimeout);
+        resume=Math.max(0L,player.getCurrentPosition());autoplay=pending.oldAutoplay;
+        store.remember(pending.target,resume);
+        player.setPlayWhenReady(autoplay);
+        connecting=false;locked=false;recoverCount=0;hideErrorActions();endBuffering();setStatus("");
+        Ui.toast(this,pending.restarted?"已切换线路；时长或定位能力不兼容，从头播放":"已切换到同一剧集线路");
+        scheduleHidePanel();
+    }
+    /** Restore logical state without issuing a network request (also used onStop). */
+    private SwitchTrial restoreTrialState(){
+        SwitchTrial pending=trial;if(pending==null)return null;
+        trial=null;ui.removeCallbacks(trialTimeout);invalidateResolution();endHoldSeek();endBuffering();
+        items=pending.oldItems;index=pending.oldIndex;resume=pending.oldPosition;autoplay=pending.oldAutoplay;boundItem=null;boundMediaId="";
+        updateLineButton(false);return pending;
+    }
+    private void rollbackSwitch(String reason){
+        SwitchTrial pending=restoreTrialState();if(pending==null)return;
+        Ui.toast(this,reason+"，恢复原线路");
+        if(!playbackStarted)return;
+        Catalog.Item original=items.get(index);
+        // Use the previous successfully resolved URI when present. The new trial
+        // used the existing player; rollback also reuses it (old TV codecs).
+        try{
+            if(pending.oldPlaybackUrl!=null&&!pending.oldPlaybackUrl.isEmpty()){
+                triedResolution=pending.oldResolution!=null;prepareMedia(original,pending.oldPlaybackUrl,pending.oldResolution);
+            }else prepareCurrent();
+        }catch(Exception e){
+            connecting=false;setStatus("恢复原线路失败，可按「重试」重新连接。");showErrorActions();showPanel(true);
+        }
+    }
+
     // 选集 / 倍速 / 画面比例都用自绘弹框：系统 AlertDialog 是 Material 蓝白样式，
     // 和播放页的深色沉浸完全是两套东西，焦点反馈也不统一。
-    private void pickEpisode(){String[] labels=new String[items.size()];for(int n=0;n<labels.length;n++)labels[n]=items.get(n).title;UiDialog.list(this,"选集",labels,index,n->{save();index=n;resume=store.position(items.get(index).url);prepare();});}
-    // 当前倍速自己记一份：media3 这个版本的 ExoPlayer 没有 getPlaybackSpeed()，读不到当前值
-    private void pickSpeed(){final float[] speeds={.75f,1f,1.25f,1.5f,2f};String[] labels={"0.75×","1.0×","1.25×","1.5×","2.0×"};int checked=1;for(int n=0;n<speeds.length;n++)if(Math.abs(playbackSpeed-speeds[n])<0.01f)checked=n;UiDialog.list(this,"播放速度",labels,checked,n->{playbackSpeed=speeds[n];if(player!=null)player.setPlaybackSpeed(playbackSpeed);});}
+    private void pickEpisode(){cancelRouteLookup();if(trial!=null){rollbackSwitch("已取消切源");return;}String[] labels=new String[items.size()];for(int n=0;n<labels.length;n++)labels[n]=items.get(n).title;UiDialog.list(this,"选集",labels,index,n->{save();index=n;resume=store.position(items.get(index).url);prepare();});}
+    // Global to this device, only for VOD. Selecting 1.0× resets to normal.
+    private void pickSpeed(){
+        if(items.isEmpty())return;
+        if(live()){Ui.toast(this,"直播固定 1.0×，不改变点播倍速");return;}
+        UiDialog.list(this,"默认点播倍速（本机所有点播）",PlaybackSpeed.options(),
+            PlaybackSpeed.index(store.vodPlaybackSpeed()),n->{
+                if(items.isEmpty()||live())return;
+                store.setVodPlaybackSpeed(PlaybackSpeed.fromIndex(n));
+                if(player!=null)applyPlaybackSpeed(player,boundItem!=null?boundItem:items.get(index));
+                else refreshSpeedControl(false);
+            });
+    }
     private void pickRatio(){String[] labels={"适应屏幕","填满屏幕","裁切放大"};UiDialog.list(this,"画面显示",labels,-1,n->video.setResizeMode(new int[]{androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT,androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL,androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM}[n]));}
-    private void save(){if(player!=null&&boundItem!=null&&stillCurrent(boundItem)){resume=player.getCurrentPosition();autoplay=player.getPlayWhenReady();store.remember(boundItem,resume);}}
-    private void change(int delta){int next=index+delta;if(next<0||next>=items.size()){Ui.toast(this,"没有更多剧集");return;}save();index=next;resume=store.position(items.get(index).url);autoplay=true;prepare();}
+    private void save(){if(trial==null&&player!=null&&boundItem!=null&&stillCurrent(boundItem)){resume=player.getCurrentPosition();autoplay=player.getPlayWhenReady();store.remember(boundItem,resume);}}
+    private void change(int delta){cancelRouteLookup();if(trial!=null){rollbackSwitch("已取消切源，请再次切集");return;}int next=index+delta;if(next<0||next>=items.size()){Ui.toast(this,"没有更多剧集");return;}save();index=next;resume=store.position(items.get(index).url);autoplay=true;prepare();}
     // Hiding the system bars in an immersive way makes Android 11 and newer raise the
     // "immersive mode confirmation" overlay, which takes the input focus and swallows the
     // next key press. Televisions keep the immersive flags, where no such overlay exists,
@@ -931,7 +1189,7 @@ public final class PlayerActivity extends Activity {
     @Override protected void onStart(){super.onStart();playbackStarted=true;ui.removeCallbacks(bufferWatch);ui.postDelayed(bufferWatch,400);if(!items.isEmpty())prepare();}
     @Override protected void onResume(){super.onResume();}
     @Override protected void onPause(){endHoldSeek();super.onPause();}
-    @Override protected void onStop(){playbackStarted=false;invalidateResolution();endHoldSeek();endBuffering();ui.removeCallbacks(bufferWatch);save();releasePlayer();if(video!=null)video.setKeepScreenOn(false);super.onStop();}
+    @Override protected void onStop(){playbackStarted=false;cancelRouteLookup();boolean restoring=trial!=null;if(restoring)restoreTrialState();invalidateResolution();endHoldSeek();endBuffering();ui.removeCallbacks(bufferWatch);if(!restoring)save();releasePlayer();if(video!=null)video.setKeepScreenOn(false);super.onStop();}
     /** 触控检测：播放页里点过屏幕（进度条、暂停等）也算「用过触控」，回到首页后不再显示扫码卡片。 */
     @Override public boolean dispatchTouchEvent(MotionEvent ev){LibreTvApplication.noteTouch(this,ev);return super.dispatchTouchEvent(ev);}
     @Override public boolean dispatchKeyEvent(KeyEvent event){
@@ -1103,6 +1361,14 @@ public final class PlayerActivity extends Activity {
     // the same key handling is done by hand instead.
     private boolean mediaKey(KeyEvent event){
         if(player==null)return false;int code=event.getKeyCode();
+        if(trial!=null&&isMediaKey(code)){
+            if(event.getAction()==KeyEvent.ACTION_DOWN&&event.getRepeatCount()==0){
+                if(code==KeyEvent.KEYCODE_MEDIA_PLAY)trial.oldAutoplay=true;
+                else if(code==KeyEvent.KEYCODE_MEDIA_PAUSE)trial.oldAutoplay=false;
+                else if(code==KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE||code==KeyEvent.KEYCODE_MUSIC)togglePlay();
+            }
+            return true;
+        }
         if(event.getAction()!=KeyEvent.ACTION_DOWN)return isMediaKey(code);
         if(code==KeyEvent.KEYCODE_MEDIA_FAST_FORWARD){player.seekForward();return true;}
         if(code==KeyEvent.KEYCODE_MEDIA_REWIND){player.seekBack();return true;}
@@ -1130,5 +1396,24 @@ public final class PlayerActivity extends Activity {
      * 所以这里用「面板是否真的可见」判断，connecting 不参与。
      */
     @Override public boolean onKeyUp(int key,KeyEvent event){if(key==KeyEvent.KEYCODE_BACK){if(fullscreen){exitFullscreen();return true;}if(panelVisible()){hidePanel();return true;}finish();return true;}return super.onKeyUp(key,event);}
-    @Override protected void onDestroy(){invalidateResolution();if(resolver!=null){resolver.shutdownNow();resolver=null;}String file=getIntent().getStringExtra("playlistFile");if(isFinishing()&&file!=null&&file.startsWith("play-")&&!file.contains("/"))new java.io.File(getCacheDir(),file).delete();super.onDestroy();}
+    @Override protected void onSaveInstanceState(Bundle out){
+        super.onSaveInstanceState(out);
+        SwitchTrial pending=trial;
+        List<Catalog.Item> savedItems=pending==null?items:pending.oldItems;
+        try{
+            String file=Playback.storePlaylist(this,savedItems);
+            Playback.deletePlaylist(this,statePlaylistFile);
+            statePlaylistFile=file;out.putString("statePlaylistFile",file);
+        }catch(Exception ignored){}
+        out.putInt("stateIndex",pending==null?index:pending.oldIndex);
+        out.putLong("stateResume",pending!=null?pending.oldPosition:player!=null&&boundItem!=null?player.getCurrentPosition():resume);
+        out.putBoolean("stateAutoplay",pending!=null?pending.oldAutoplay:player!=null&&boundItem!=null?player.getPlayWhenReady():autoplay);
+    }
+    @Override protected void onDestroy(){
+        cancelRouteLookup();ui.removeCallbacks(trialTimeout);invalidateResolution();
+        if(routeWorker!=null){routeWorker.shutdownNow();routeWorker=null;}
+        if(resolver!=null){resolver.shutdownNow();resolver=null;}
+        if(isFinishing()){Playback.deletePlaylist(this,getIntent().getStringExtra("playlistFile"));Playback.deletePlaylist(this,statePlaylistFile);}
+        super.onDestroy();
+    }
 }

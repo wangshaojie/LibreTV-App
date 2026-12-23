@@ -48,6 +48,11 @@ final class Probe {
         void cancel(){stopped.set(true);workers.shutdownNow();List<HttpURLConnection> active=new ArrayList<>(connections);List<Socket> raw=new ArrayList<>(sockets);if(!active.isEmpty()||!raw.isEmpty()){Thread close=new Thread(()->{for(Socket socket:raw)try{socket.close();}catch(IOException ignored){}for(HttpURLConnection c:active)c.disconnect();},"probe-disconnect");close.setDaemon(true);close.start();}}
         boolean cancelled(){return stopped.get();}
         String text(String url)throws IOException{return new String(fetch(url,Collections.emptyMap(),12*1024*1024,false).data,java.nio.charset.StandardCharsets.UTF_8);}
+        /** Reuse the cancellable probe transport for a short related sequence of CMS requests. */
+        String text(String url,long deadlineNanos)throws IOException{
+            deadline.set(deadlineNanos);
+            try{return text(url);}finally{deadline.remove();}
+        }
         void start(List<Catalog.Item> targets,boolean sources,Listener listener){
             AtomicInteger next=new AtomicInteger(),completed=new AtomicInteger(),remaining=new AtomicInteger(4);
             for(int n=0;n<4;n++)workers.execute(()->{try{int index;while(!stopped.get()&&(index=next.getAndIncrement())<targets.size()){
