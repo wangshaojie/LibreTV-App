@@ -43,11 +43,16 @@ jobs:
 
       - name: Collect and verify
         run: |
+          set -euo pipefail
           mkdir -p out
-          cp android/app/build/outputs/apk/debug/app-debug.apk out/LibreTV-App-universal-debug.apk
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose out/LibreTV-App-v2.0.24-universal-debug.apk
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging out/LibreTV-App-v2.0.24-universal-debug.apk | head -6
-          cd out && sha256sum *.apk > SHA256SUMS.txt
+          apk=out/LibreTV-App-universal-debug.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
+          badging="$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")"
+          printf '%s\n' "$badging"
+          grep -q "sdkVersion:'21'" <<< "$badging"
+          grep -q "name='com.wangshaojie.libretv'" <<< "$badging"
+          cd out && sha256sum "${apk##*/}" > SHA256SUMS.txt
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
