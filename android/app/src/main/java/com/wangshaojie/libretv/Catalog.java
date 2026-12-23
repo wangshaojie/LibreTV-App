@@ -56,8 +56,8 @@ public final class Catalog {
     }
     public static List<Item> search(String json,String url,String name)throws JSONException {
         JSONObject data=new JSONObject(json);JSONArray list=data.optJSONArray("list");List<Item> out=new ArrayList<>();
-        if(list==null){if(!data.has("list"))throw new JSONException("不是 Apple CMS JSON 接口");return out;}
-        for(int n=0;n<list.length();n++){JSONObject v=list.optJSONObject(n);if(v==null)continue;Item i=new Item();i.title=v.optString("vod_name");i.vodId=v.optString("vod_id");i.group=v.optString("vod_remarks");i.source=url;i.sourceName=name;i.poster=v.optString("vod_pic");i.summary=v.optString("vod_content");i.rating=v.optString("vod_douban_score");i.year=v.optString("vod_year");i.remarks=v.optString("vod_remarks");i.category=v.optString("type_name");out.add(i);}return out;
+        if(list==null){if(!data.has("list")||!data.isNull("list"))throw new JSONException("不是有效的 Apple CMS JSON 列表");return out;}
+        for(int n=0;n<list.length();n++){JSONObject v=list.optJSONObject(n);if(v==null)continue;Item i=new Item();i.title=v.optString("vod_name");i.vodId=v.optString("vod_id");i.group=v.optString("vod_remarks");i.source=url;i.sourceName=name;i.poster=v.optString("vod_pic");i.summary=v.optString("vod_content");i.rating=v.optString("vod_douban_score");i.year=v.optString("vod_year");i.remarks=v.optString("vod_remarks");i.category=v.optString("type_name");if(!v.isNull("vod_name")&&!v.isNull("vod_id")&&!i.title.trim().isEmpty()&&!i.vodId.trim().isEmpty())out.add(i);}return out;
     }
     public static List<Item> recommendations(String json,String type)throws JSONException{
         JSONArray subjects=new JSONObject(json).getJSONArray("subjects");List<Item> out=new ArrayList<>();

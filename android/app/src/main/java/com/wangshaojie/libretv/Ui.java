@@ -190,6 +190,15 @@ final class Ui {
      * 纯图标控件（顶栏图标、侧边导航）另走一档：深青底 + 白色图标。
      */
     static StateListDrawable focus(){StateListDrawable d=new StateListDrawable();for(int state:new int[]{android.R.attr.state_focused,android.R.attr.state_selected,android.R.attr.state_activated,android.R.attr.state_pressed})d.addState(new int[]{state},shape(ACCENT_LIGHT,0));d.addState(new int[]{},shape(CARD,0));return d;}
+    /** Strong contrast for a whole source row selected by a TV remote. */
+    static StateListDrawable sourceCardFocus(Context c){
+        StateListDrawable state=new StateListDrawable();
+        GradientDrawable active=shape(ACCENT_SOFT,0);
+        active.setStroke(dp(c,3),ACCENT_DEEP);
+        state.addState(new int[]{android.R.attr.state_focused},active);
+        state.addState(new int[]{},shape(CARD,0));
+        return state;
+    }
     static TextView text(Context c,String value,int size){TextView t=new TextView(c);t.setText(value);t.setTextSize(size);t.setTextColor(TEXT);t.setPadding(dp(c,8),dp(c,8),dp(c,8),dp(c,8));return t;}
     static Button button(Context c,String name,Runnable action){Button b=new Button(c);b.setText(name);b.setTextColor(TEXT);b.setTextSize(15);b.setAllCaps(false);b.setBackground(focus());b.setMinHeight(dp(c,48));b.setPadding(dp(c,14),0,dp(c,14),0);b.setOnClickListener(v->action.run());b.setContentDescription(name);
         focusable(b,c);plain(b);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,dp(c,48));lp.setMargins(dp(c,3),dp(c,3),dp(c,3),dp(c,3));b.setLayoutParams(lp);return b;}

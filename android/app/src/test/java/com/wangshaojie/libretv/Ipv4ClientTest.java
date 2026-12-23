@@ -68,4 +68,8 @@ public class Ipv4ClientTest {
         java.net.Proxy proxy=Ipv4Client.proxyFor(new java.net.URL("https://example.com/list.json"));
         assertTrue(proxy==null||proxy.type()!=null);
     }
+    @Test public void oversizedChunkIsReadOnlyToHardLimit()throws Exception{
+        byte[] response=("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffff\r\nabcdEFGH").getBytes("UTF-8");
+        assertEquals("abcd",new String(Ipv4Client.read(new java.io.ByteArrayInputStream(response),4,false).data,"UTF-8"));
+    }
 }

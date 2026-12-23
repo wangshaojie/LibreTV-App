@@ -18,6 +18,44 @@ import java.io.*;
 @androidx.media3.common.util.UnstableApi
 public final class MainActivity extends Activity {
     private Store store;
+    private String vodGraph="",liveGraph="",discoveryMode="";
+    private final Handler graphHandler=new Handler(Looper.getMainLooper());
+    private final Runnable sourceGraphRefresh=this::refreshSourceGraph;
+    private final SharedPreferences.OnSharedPreferenceChangeListener graphListener=(prefs,key)->{
+        if("sources".equals(key)||"preferences".equals(key)){
+            graphHandler.removeCallbacks(sourceGraphRefresh);
+            graphHandler.post(sourceGraphRefresh);
+        }
+    };
+    private void initSourceGraph(){
+        JSONArray sources=store.array("sources");
+        vodGraph=SourceGraph.signature(sources,"vod");liveGraph=SourceGraph.signature(sources,"live");
+        discoveryMode=SourceGraph.discoverMode(store.object("preferences"));
+        store.watch(graphListener);
+    }
+    private void refreshSourceGraph(){
+        if(!foreground||isFinishing()||isDestroyed())return;
+        JSONArray sources=store.array("sources");
+        String vodNow=SourceGraph.signature(sources,"vod"),liveNow=SourceGraph.signature(sources,"live");
+        String modeNow=SourceGraph.discoverMode(store.object("preferences"));
+        boolean vodChanged=!vodGraph.equals(vodNow),liveChanged=!liveGraph.equals(liveNow),modeChanged=!discoveryMode.equals(modeNow);
+        vodGraph=vodNow;liveGraph=liveNow;discoveryMode=modeNow;
+        if(vodChanged||modeChanged){
+            if(page.equals("home"))home();
+            else if(page.startsWith("catalog:"))browse(catalogType,catalogTag);
+        }
+        if(vodChanged&&page.equals("vod")){
+            // Don't restart a search with half-typed input, or steal remote/keyboard focus.
+            // Clear results from the old graph, leaving the input and explicit Search intact.
+            generation++;
+            synchronized(tasks){for(Future<?> task:tasks)task.cancel(true);tasks.clear();}
+            items.clear();shown.clear();grouped.clear();refresh();
+            if(emptyTitle!=null)emptyTitle.setText("片源已变化，请重新搜索");
+            if(emptyHint!=null)emptyHint.setText("输入片名或再次点击搜索");
+            status.setText("已启用 "+SourceGraph.enabled(sources,"vod").size()+" 个点播源 · 请重新搜索");
+        }
+        if(liveChanged&&page.equals("live"))live();
+    }
     private LinearLayout content;
     private TextView status,emptyTitle,emptyHint;
     private AbsListView list;
@@ -130,6 +168,8 @@ public final class MainActivity extends Activity {
     private final ArrayDeque<String> backStack=new ArrayDeque<>();
     /** 每个页面的视觉快照：滚动位置、搜索词、焦点落在哪张卡片上 */
     private final Map<String,Snapshot> snapshots=new HashMap<>();
+    private final SourceFocusNavigator sourceFocus=new SourceFocusNavigator();
+    private final Set<Integer> handledSourceDirections=new HashSet<>();
     /** 当前页的主滚动容器（首页 / 我的页） */
     private ScrollView mainScroll;
     /** section 标题与容器的关系（原来用 setTag 存的，和滚动快照的 tag 冲突） */
@@ -163,7 +203,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override public void onCreate(Bundle b){
-        super.onCreate(b);store=new Store(this);if(Ui.tv(this))setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        super.onCreate(b);store=new Store(this);initSourceGraph();if(Ui.tv(this))setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
         boolean tv=Ui.tv(this);LinearLayout root=new LinearLayout(this);root.setOrientation(tv?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);Ui.inset(this,root);
         // 侧边栏：白卡片浮在暖白页面底上（扁平化后无描边无投影，靠底色差异分层）
         LinearLayout navWrap=tv?Ui.column(this):Ui.row(this);
@@ -225,12 +265,15 @@ public final class MainActivity extends Activity {
         s.listTop=list==null?0:list.getTop();
         s.term=query==null?"":query.getText().toString();
         s.focusKey=focusedKey();
+        if(page.equals("sources")&&SourceFocusNavigator.keyOf(getCurrentFocus())==null&&sourceFocus.lastKey()!=null)
+            s.focusKey=sourceFocus.lastKey();
         s.listFocus=list!=null&&list.hasFocus()?list.getSelectedItemPosition():-1;
         s.hScroll.clear();
         collectScroll(content,s.hScroll);
     }
     /** 重建页面后把视觉状态还原回去 —— 用户返回时看到的还是刚才那一屏 */
     private void restoreSnapshot(){
+        final int snapshotGeneration=generation;
         Snapshot s=snapshots.get(page);
         // 没有快照也要往下走：最后那段「把焦点放回内容区」的兜底正是给首次进入的页面准备的。
         // 以前这里 s==null 直接 return，焦点就交给系统按几何位置自己挑，
@@ -242,15 +285,18 @@ public final class MainActivity extends Activity {
         final int listFocus=s==null?-1:s.listFocus;
         final View root=content;
         if(query!=null&&term!=null&&!term.isEmpty()&&query.getText().length()==0)query.setText(term);
-        if(mainScroll!=null&&scrollY>0)mainScroll.post(()->mainScroll.scrollTo(0,scrollY));
-        if(list!=null&&listPosition>=0)list.post(()->list.setSelectionFromTop(listPosition,listTop));
+        if(mainScroll!=null&&scrollY>0){
+            final ScrollView scroll=mainScroll;
+            scroll.post(()->{if(current(snapshotGeneration))scroll.scrollTo(0,scrollY);});
+        }
+        if(list!=null&&listPosition>=0)list.post(()->{if(current(snapshotGeneration)&&list!=null)list.setSelectionFromTop(listPosition,listTop);});
         // 列表里的焦点单独还原：列表项是运行时生成的、没有 contentDescription，
         // 只认得出「第几项」。setSelection 会顺手把该项顶到第一行，
         // 所以紧接着再把滚动位置压回去，最后才 requestFocus。
         if(list!=null&&listFocus>=0){
             pendingListFocus=listFocus;
             list.post(()->{
-                if(list==null||list.getCount()<=listFocus)return;   // 还没数据：等 refresh() 里再落
+                if(!current(snapshotGeneration)||list==null||list.getCount()<=listFocus)return;   // 还没数据：等 refresh() 里再落
                 pendingListFocus=-1;
                 list.setSelection(listFocus);
                 if(listPosition>=0)list.setSelectionFromTop(listPosition,listTop);
@@ -264,6 +310,7 @@ public final class MainActivity extends Activity {
         }
         if(root==null)return;
         root.post(()->{
+            if(!current(snapshotGeneration))return;
             View v=focusKey==null?null:findByDesc(root,focusKey);
             if(v!=null){v.requestFocus();pendingFocus=null;return;}
             // 记在异步内容上（首页海报要等片单回来才建）：先挂着，画出来再对一次
@@ -359,10 +406,14 @@ public final class MainActivity extends Activity {
         return false;
     }
     private String focusedKey(){
-        View f=getWindow().getDecorView().findFocus();
-        if(f==null||f.getContentDescription()==null)return null;
-        String d=f.getContentDescription().toString();
-        return d.length()==0?null:d;
+        return focusIdentity(getWindow().getDecorView().findFocus());
+    }
+    private static String focusIdentity(View view){
+        String key=SourceFocusNavigator.keyOf(view);
+        if(key!=null)return key;
+        if(view==null||view.getContentDescription()==null)return null;
+        String description=view.getContentDescription().toString();
+        return description.isEmpty()?null:description;
     }
     private void collectScroll(View v,Map<String,Integer> out){
         if(v instanceof HorizontalScrollView&&v.getTag() instanceof String){Object t=v.getTag();out.put((String)t,((HorizontalScrollView)v).getScrollX());}
@@ -375,8 +426,8 @@ public final class MainActivity extends Activity {
     }
     private View findByDesc(View v,String desc){
         if(v==null||desc==null)return null;   // 防御：desc 为空时别再往下走，否则 desc.equals(...) 直接 NPE
-        CharSequence own=v.getContentDescription();
-        if(own!=null&&desc.contentEquals(own)&&v.isFocusable())return v;
+        String own=focusIdentity(v);
+        if(desc.equals(own)&&v.isFocusable())return v;
         if(v instanceof ViewGroup){ViewGroup g=(ViewGroup)v;for(int n=0;n<g.getChildCount();n++){View r=findByDesc(g.getChildAt(n),desc);if(r!=null)return r;}}
         return null;
     }
@@ -461,8 +512,8 @@ public final class MainActivity extends Activity {
     private void posterRow(LinearLayout box,String key,List<Catalog.Item> cards){box.removeAllViews();HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.setHorizontalScrollBarEnabled(false);scroll.setClipToPadding(false);scroll.setTag("h:"+key);LinearLayout row=Ui.row(this);row.setPadding(Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3),Ui.dp(this,8));int width=Ui.tv(this)?128:104;for(Catalog.Item item:cards){View card=Ui.poster(this,item,width,()->open(item));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Ui.dp(this,width),-2);lp.setMargins(0,0,Ui.dp(this,10),0);row.addView(card,lp);}scroll.addView(row);box.addView(scroll);
         // 卡片刚画出来：如果上次离开这页时焦点就在某一张上，这时候才能把它找回来
         applyPendingFocus();}
-    private void homeSection(LinearLayout body,DoubanCategories.Cat cat,int token,ImageView hero,TextView title,Button action){final String name=cat.name,type=cat.type,tag=cat.tag,key="cat:"+cat.id;LinearLayout box=section(body,name,()->browse(type,tag));List<Catalog.Item> cached=store.cached(Discover.key(type,tag));if(!cached.isEmpty())posterRow(box,key,cached.subList(0,Math.min(12,cached.size())));else{LinearLayout skeleton=Ui.row(this);for(int n=0;n<3;n++){View placeholder=new View(this);placeholder.setBackground(Ui.shape(Ui.CHIP,0));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,160),1);lp.setMargins(Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3),0);skeleton.addView(placeholder,lp);}box.addView(skeleton);}
-        tasks.add(workers.submit(()->{try{List<Catalog.Item> cards=Discover.load(store,type,tag,0);runOnUiThread(()->{if(!current(token))return;posterRow(box,key,cards.subList(0,Math.min(12,cards.size())));TextView titleView=sectionTitles.get(box);if(titleView!=null)titleView.setText(!cards.isEmpty()&&!cards.get(0).source.isEmpty()?(type.equals("tv")?"剧集 · 最近更新":"电影 · 最近更新"):name);if(hero!=null&&!cards.isEmpty()){Catalog.Item first=cards.get(0);Images.load(this,first.poster,hero);title.setText(first.title);action.setText("找片源");action.setOnClickListener(v->open(first));}});}catch(Exception e){runOnUiThread(()->{if(!current(token)||!cached.isEmpty())return;box.removeAllViews();box.addView(Ui.label(this,"片单暂未加载成功，仍可直接搜索影片",14,Ui.MUTED));box.addView(Ui.soft(this,"重新加载",this::home));});}}));
+    private void homeSection(LinearLayout body,DoubanCategories.Cat cat,int token,ImageView hero,TextView title,Button action){final String name=cat.name,type=cat.type,tag=cat.tag,key="cat:"+cat.id;LinearLayout box=section(body,name,()->browse(type,tag));List<Catalog.Item> cached=Discover.cached(store,type,tag);if(!cached.isEmpty())posterRow(box,key,cached.subList(0,Math.min(12,cached.size())));else{LinearLayout skeleton=Ui.row(this);for(int n=0;n<3;n++){View placeholder=new View(this);placeholder.setBackground(Ui.shape(Ui.CHIP,0));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,160),1);lp.setMargins(Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3),0);skeleton.addView(placeholder,lp);}box.addView(skeleton);}
+        tasks.add(workers.submit(()->{try{List<Catalog.Item> loaded=Discover.load(store,type,tag,0);runOnUiThread(()->{if(!current(token))return;List<Catalog.Item> cards=Discover.eligible(store,loaded);posterRow(box,key,cards.subList(0,Math.min(12,cards.size())));TextView titleView=sectionTitles.get(box);if(titleView!=null)titleView.setText(!cards.isEmpty()&&!cards.get(0).source.isEmpty()?(type.equals("tv")?"剧集 · 最近更新":"电影 · 最近更新"):name);if(hero!=null&&!cards.isEmpty()){Catalog.Item first=cards.get(0);Images.load(this,first.poster,hero);title.setText(first.title);action.setText("找片源");action.setOnClickListener(v->open(first));}});}catch(Exception e){runOnUiThread(()->{if(!current(token))return;List<Catalog.Item> usable=Discover.eligible(store,cached);if(!usable.isEmpty()){posterRow(box,key,usable.subList(0,Math.min(12,usable.size())));return;}box.removeAllViews();box.addView(Ui.label(this,"片单暂未加载成功，仍可直接搜索影片",14,Ui.MUTED));box.addView(Ui.soft(this,"重新加载",this::home));});}}));
     }
     private void browse(String type,String tag){
         pushBack();reset("catalog:"+type);catalogType=type;catalogTag=tag;catalogOffset=0;content.addView(Ui.heading(this,type.equals("movie")?"发现电影":"发现剧集"));LinearLayout tabs=Ui.row(this);
@@ -475,7 +526,7 @@ public final class MainActivity extends Activity {
         // 自动续页：同一时间只跑一个请求；已经到底就不再空转（避免每次移动选中项都白打一次）
         if(more&&(catalogLoading||catalogDone))return;
         if(more)catalogLoading=true;
-        final int token=generation;final int offset=more?catalogOffset+24:0;status.setText(more?"正在加载更多…":"正在加载"+catalogTag+"片单…");tasks.add(workers.submit(()->{try{List<Catalog.Item> cards=Discover.load(store,catalogType,catalogTag,offset);runOnUiThread(()->{if(!current(token)){catalogLoading=false;return;}if(!more)shown.clear();Set<String> known=new HashSet<>();for(Catalog.Item i:shown)known.add(Catalog.titleKey(i.title));int added=0;for(Catalog.Item i:cards)if(known.add(Catalog.titleKey(i.title))){shown.add(i);added++;}catalogOffset=offset;catalogLoading=false;if(added==0)catalogDone=true;refresh();focusGrid();status.setText(added==0?"已经到底了":"共 "+shown.size()+" 部 · 点击海报查找片源 · 到底自动加载");});}catch(Exception e){runOnUiThread(()->{catalogLoading=false;if(current(token))status.setText("片单暂不可用，可重试或使用点播搜索");});}}));}
+        final int token=generation;final int offset=more?catalogOffset+24:0;status.setText(more?"正在加载更多…":"正在加载"+catalogTag+"片单…");tasks.add(workers.submit(()->{try{List<Catalog.Item> cards=Discover.load(store,catalogType,catalogTag,offset);runOnUiThread(()->{if(!current(token))return;if(!more)shown.clear();else{List<Catalog.Item> usable=Discover.eligible(store,shown);shown.clear();shown.addAll(usable);}Set<String> known=new HashSet<>();for(Catalog.Item i:shown)known.add(Catalog.titleKey(i.title));int added=0;for(Catalog.Item i:Discover.eligible(store,cards))if(known.add(Catalog.titleKey(i.title))){shown.add(i);added++;}catalogOffset=offset;catalogLoading=false;if(added==0)catalogDone=true;refresh();focusGrid();status.setText(added==0?"已经到底了":"共 "+shown.size()+" 部 · 点击海报查找片源 · 到底自动加载");});}catch(Exception e){runOnUiThread(()->{if(current(token)){catalogLoading=false;status.setText("片单暂不可用，可重试或使用点播搜索");}});}}));}
     private void mine(){
         reset("my");
         LinearLayout body=Ui.column(this);mainScroll=Ui.scroll(this,body);content.addView(mainScroll,new LinearLayout.LayoutParams(-1,0,1));
@@ -705,6 +756,7 @@ public final class MainActivity extends Activity {
         if(!next.equals("my"))stopConfigServer();
         // 先把当前页的视觉状态存下来 —— 无论这次是切换页面还是原地重建
         saveSnapshot();
+        sourceFocus.clear();
         generation++;
         // 遍历期间配置服务的请求线程可能正在 add（浏览器点了「同步订阅」），
         // 必须整段加锁，否则取消任务这行会抛 ConcurrentModificationException
@@ -723,7 +775,8 @@ public final class MainActivity extends Activity {
         if(pageTitle!=null)pageTitle.setText(primary?"":titleFor(next));
         if(backButton!=null)backButton.setVisibility(primary?View.GONE:View.VISIBLE);
         // 页面搭好后把滚动位置、搜索词、焦点位置还原回去
-        content.post(this::restoreSnapshot);
+        final int snapshotGeneration=generation;
+        content.post(()->{if(current(snapshotGeneration))restoreSnapshot();});
     }
     /** 二级页面的顶栏标题：一级页面没有顶栏，这里只管二级 */
     private String titleFor(String key){
@@ -1072,7 +1125,7 @@ public final class MainActivity extends Activity {
         for(Catalog.Item item:items)if((q.isEmpty()||item.title.toLowerCase(Locale.ROOT).contains(q))&&(group.equals("全部分组")||group.equals(item.group))&&(!onlyAvailable||channelHealth.optJSONObject(item.url)!=null&&channelHealth.optJSONObject(item.url).optBoolean("ok")))shown.add(item);
         refresh();status.setText(onlyAvailable&&shown.isEmpty()?"暂无可连接结果，请先测活或切换订阅":"共 "+shown.size()+" 项 · 长按或按菜单键收藏");
     }
-    private List<JSONObject> sourcesOf(String type){List<JSONObject> out=new ArrayList<>();JSONArray array=store.array("sources");for(int n=0;n<array.length();n++){JSONObject s=array.optJSONObject(n);if(s!=null&&type.equals(s.optString("type"))&&s.optBoolean("enabled",true))out.add(s);}return out;}
+    private List<JSONObject> sourcesOf(String type){return SourceGraph.enabled(store.array("sources"),type);}
     private void live(){
         reset("live");onlyAvailable=false;liveSources=sourcesOf("live");content.addView(Ui.heading(this,"直播频道"));searchBox("搜索频道或节目",this::filter);
         // 源与分组都用胶囊行，不用系统 Spinner：系统下拉是默认蓝白样式，与品牌脱节，遥控器操作也不顺手
@@ -1090,11 +1143,12 @@ public final class MainActivity extends Activity {
     /** 把胶囊行里第 index 项标成选中态 */
     private void markChip(LinearLayout row,int index){for(int n=0;n<row.getChildCount();n++)if(row.getChildAt(n) instanceof Button)((Button)row.getChildAt(n)).setSelected(n==index);}
     private void loadLive(JSONObject source){
+        if(!Discover.enabled(store,"live",source.optString("url"))){live();return;}
         final int token=++generation;group="全部分组";items.clear();shown.clear();items.addAll(store.cached("playlist:"+source.optString("url")));filter();status.setText("正在更新 "+source.optString("name")+"…");
         tasks.add(workers.submit(()->{try{
             List<Catalog.Item> channels=Catalog.m3u(Net.get(source.optString("url")),source.optString("url"));if(channels.isEmpty())throw new IOException("列表没有 HTTP/HTTPS 节目，请检查是否为 M3U 地址");
             for(Catalog.Item i:channels){i.sourceName=source.optString("name");i.source=source.optString("url");}store.cache("playlist:"+source.optString("url"),channels);android.util.Log.i("LibreTV-Net","Subscription loaded: "+channels.size()+" entries");
-            runOnUiThread(()->{if(!current(token))return;items.clear();items.addAll(channels);LinkedHashSet<String> gs=new LinkedHashSet<>();gs.add("全部分组");for(Catalog.Item i:items)if(!i.group.isEmpty())gs.add(i.group);
+            runOnUiThread(()->{if(!current(token)||!Discover.enabled(store,"live",source.optString("url")))return;items.clear();items.addAll(channels);LinkedHashSet<String> gs=new LinkedHashSet<>();gs.add("全部分组");for(Catalog.Item i:items)if(!i.group.isEmpty())gs.add(i.group);
                 List<String> groups=new ArrayList<>(gs);group="全部分组";groupRow.removeAllViews();
                 for(String value:groups){final String name=value;Button b=Ui.chipOutline(this,name,false,()->{group=name;markChip(groupRow,groups.indexOf(name));filter();});groupRow.addView(b);}
                 if(restoreGroup!=null&&!restoreGroup.isEmpty()){int at=groups.indexOf(restoreGroup);if(at>=0){markChip(groupRow,at);group=restoreGroup;}}
@@ -1109,12 +1163,12 @@ public final class MainActivity extends Activity {
     private void namedSearch(String name){vod();query.setText(name);searchVod();}
     private void searchVod(){
         String term=query.getText().toString().trim();if(term.isEmpty()){Ui.toast(this,"请输入片名");return;}List<JSONObject> sources=sourcesOf("vod");if(sources.isEmpty()){Ui.message(this,"请先在源管理添加 Apple CMS 点播源");return;}
-        ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(query.getWindowToken(),0);query.clearFocus();for(Future<?> task:tasks)task.cancel(true);tasks.clear();store.searchHistory(term);if(emptyTitle!=null)emptyTitle.setText("正在全源搜索…");final int token=++generation;items.clear();shown.clear();grouped.clear();refresh();status.setText("正在搜索 "+sources.size()+" 个源…");AtomicInteger done=new AtomicInteger(),failed=new AtomicInteger();
-        for(JSONObject source:sources)tasks.add(workers.submit(()->{List<Catalog.Item> found=new ArrayList<>();String failure="";try{found=Catalog.search(Net.get(cmsUrl(source.optString("url"),"videolist","wd",term)),source.optString("url"),source.optString("name"));}catch(Exception e){failed.incrementAndGet();failure=error(e);}final List<Catalog.Item> results=found;final String issue=failure;
+        ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(query.getWindowToken(),0);query.clearFocus();for(Future<?> task:tasks)task.cancel(true);tasks.clear();store.searchHistory(term);if(emptyTitle!=null)emptyTitle.setText("正在全源搜索…");final int token=++generation;items.clear();shown.clear();grouped.clear();refresh();status.setText("正在搜索 "+sources.size()+" 个源…");AtomicInteger done=new AtomicInteger(),failed=new AtomicInteger(),empty=new AtomicInteger();
+        for(JSONObject source:sources)tasks.add(workers.submit(()->{List<Catalog.Item> found=new ArrayList<>();String failure="";try{if(Discover.enabled(store,"vod",source.optString("url"))){found=Catalog.search(Net.get(cmsUrl(source.optString("url"),"videolist","wd",term)),source.optString("url"),source.optString("name"));if(found.isEmpty())empty.incrementAndGet();}}catch(Exception e){failed.incrementAndGet();failure=error(e);}final List<Catalog.Item> results=found;final String issue=failure;
             // 增量聚合：每个源到达时只处理它自己的结果。
             // 旧实现每来一个源就清空并重建 grouped 与 shown 全表（结果上千时是 O(源数×总数)），
             // 9 个源就能把主线程压住，电视上表现为搜索过程中界面僵住。
-            runOnUiThread(()->{if(!current(token))return;int inserted=0;for(Catalog.Item item:results){items.add(item);String key=Catalog.titleKey(item.title);List<Catalog.Item> choices=grouped.get(key);if(choices==null){choices=new ArrayList<>();grouped.put(key,choices);choices.add(item);Catalog.Item first=Catalog.Item.from(item.json());first.remarks="1 个来源 · "+first.remarks;shown.add(first);inserted++;}else{choices.add(item);for(int n=0;n<shown.size();n++){Catalog.Item card=shown.get(n);if(key.equals(Catalog.titleKey(card.title))){Catalog.Item first=Catalog.Item.from(choices.get(0).json());first.remarks=choices.size()+" 个来源 · "+first.remarks;shown.set(n,first);break;}}}}refresh();focusGrid();int completed=done.incrementAndGet();if(completed==sources.size()&&shown.isEmpty()&&emptyTitle!=null){emptyTitle.setText("没有找到匹配的影片");emptyHint.setText("换个关键词试试，或在源管理中检查片源");}status.setText("已搜索 "+completed+"/"+sources.size()+" 个源 · "+shown.size()+" 部影片"+(failed.get()>0?" · "+failed.get()+" 个源暂不可用":"")+(items.isEmpty()&&completed==sources.size()?" · 可换个关键词或检查源":""));});}));
+            runOnUiThread(()->{if(!current(token))return;int inserted=0;Set<String> enabledUrls=SourceGraph.enabledUrls(store.array("sources"),"vod");for(Catalog.Item item:results){if(!enabledUrls.contains(item.source))continue;items.add(item);String key=Catalog.titleKey(item.title);List<Catalog.Item> choices=grouped.get(key);if(choices==null){choices=new ArrayList<>();grouped.put(key,choices);choices.add(item);Catalog.Item first=Catalog.Item.from(item.json());first.remarks="1 个来源 · "+first.remarks;shown.add(first);inserted++;}else{choices.add(item);for(int n=0;n<shown.size();n++){Catalog.Item card=shown.get(n);if(key.equals(Catalog.titleKey(card.title))){Catalog.Item first=Catalog.Item.from(choices.get(0).json());first.remarks=choices.size()+" 个来源 · "+first.remarks;shown.set(n,first);break;}}}}refresh();focusGrid();int completed=done.incrementAndGet();if(completed==sources.size()&&shown.isEmpty()&&emptyTitle!=null){emptyTitle.setText(failed.get()==sources.size()?"所有点播源搜索失败":"没有找到匹配的影片");emptyHint.setText(failed.get()==sources.size()?"请在源管理测活，检查接口、搜索和样本播放诊断":"换个关键词试试，或在源管理中检查片源");}status.setText("已搜索 "+completed+"/"+sources.size()+" 个源 · "+shown.size()+" 部影片"+(failed.get()>0?" · "+failed.get()+" 个接口搜索异常":"")+(empty.get()>0?" · "+empty.get()+" 个源无结果":"")+(items.isEmpty()&&completed==sources.size()?" · 可换个关键词或检查源":""));});}));
     }
     static String cmsUrl(String base,String action,String key,String value){
         Uri uri=Uri.parse(base);Uri.Builder builder=uri.buildUpon().clearQuery();for(String name:uri.getQueryParameterNames())if(!Arrays.asList("ac","wd","ids","pg").contains(name))for(String v:uri.getQueryParameters(name))builder.appendQueryParameter(name,v);
@@ -1154,6 +1208,15 @@ public final class MainActivity extends Activity {
     /** 按播放地址从列表里剔除一条（兼容 API 21，没有 removeIf） */
     private static void dropByUrl(List<Catalog.Item> list,String url){for(int n=list.size()-1;n>=0;n--)if(list.get(n).url.equals(url))list.remove(n);}
     private void open(Catalog.Item item){
+        // Discovery and search cards must still refer to an enabled source when
+        // the user clicks/presses OK. Explicit saved/history entries retain their
+        // previous semantics: they are not automatically discarded on source changes.
+        if(item.url.isEmpty()&&(page.equals("home")||page.startsWith("catalog:")||page.equals("vod"))&&!item.source.isEmpty()&&!Discover.enabled(store,"vod",item.source)){
+            Ui.toast(this,"该片源已停用或删除，请重新搜索");refreshSourceGraph();return;
+        }
+        if(item.live&&page.equals("live")&&!item.source.isEmpty()&&!Discover.enabled(store,"live",item.source)){
+            Ui.toast(this,"该直播源已停用或删除");refreshSourceGraph();return;
+        }
         if(!item.url.isEmpty()){
             if(item.live&&page.equals("live")){play(new ArrayList<>(shown),Math.max(0,shown.indexOf(item)));return;}
             if(item.live){play(Collections.singletonList(item),0);return;}
@@ -1167,7 +1230,13 @@ public final class MainActivity extends Activity {
         if(item.source.isEmpty()){namedSearch(item.title);return;}
         // 搜索聚合出的同名影片把全部片源带进详情页，由详情页内的片源行直接切换，不再弹窗二次选择
         List<Catalog.Item> choices=grouped.get(Catalog.titleKey(item.title));
-        if(page.equals("vod")&&choices!=null&&choices.size()>1)detail(choices.get(0),choices);else detail(item,choices);
+        if(page.equals("vod")&&choices!=null){
+            List<Catalog.Item> available=new ArrayList<>();
+            JSONArray graph=store.array("sources");
+            for(Catalog.Item choice:choices)if(SourceGraph.enabled(graph,"vod",choice.source))available.add(choice);
+            if(available.isEmpty()){Ui.toast(this,"匹配的片源已不再启用，请重新搜索");refreshSourceGraph();return;}
+            detail(available.get(0),available);
+        }else detail(item,null);
     }
     /**
      * 从观看记录打开一部剧：按需重新拉一次该片的剧集列表，拿到全集再进播放页。
@@ -1226,6 +1295,23 @@ public final class MainActivity extends Activity {
             return;
         }
         UiDialog.list(this,item.title,new String[]{"打开",store.favorite(item)?"取消收藏":"加入收藏"},-1,n->{if(n==0)open(item);else{store.toggleFavorite(item);Ui.toast(this,"收藏已更新");if(page.equals("favorites"))saved("favorites");else refresh();}});}
+    @Override public boolean dispatchKeyEvent(KeyEvent event){
+        // Intercept only directional remote/keyboard events on this screen.
+        // ScrollView's default geometric focus search can stop at an invisible
+        // container or scroll without selecting the corresponding next button.
+        int key=event.getKeyCode();
+        if(event.getAction()==KeyEvent.ACTION_UP&&handledSourceDirections.remove(key))return true;
+        if(page.equals("sources")&&event.getAction()==KeyEvent.ACTION_DOWN){
+            View focus=getCurrentFocus();
+            boolean tv=Ui.tv(this);
+            if(sourceFocus.move(focus,key,tv?navigation.get("my"):null,backButton,tv&&navigation.containsValue(focus))){
+                pendingFocus=null;pendingListFocus=-1;
+                handledSourceDirections.add(key);
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
     @Override public boolean onKeyDown(int key,KeyEvent e){
         // 用户自己开始按键了：等异步内容渲染再恢复的那个焦点别再抢了
         if(key!=KeyEvent.KEYCODE_BACK){pendingFocus=null;pendingListFocus=-1;}
@@ -1416,8 +1502,11 @@ public final class MainActivity extends Activity {
         public String exportJson(){
             try{return ConfigBackup.export(store).toString(2);}catch(Exception e){return "{}";}
         }
+        public JSONObject previewImport(String text)throws JSONException{
+            return ConfigImport.parse(text).preview();
+        }
         public String importJson(String text){
-            try{ConfigBackup.parse(new JSONObject(text)).apply(store);return null;}
+            try{ConfigImport.parse(text).applyConfiguration(store);return null;}
             catch(Exception e){return error(e);}
         }
     };
@@ -1776,7 +1865,8 @@ public final class MainActivity extends Activity {
         // 这一页以前是 ListView + item 里放按钮，遥控器怎么按都命中不了那三个按钮：
         // ListView 的 itemsCanFocus 默认 false，item 里的 Button 一律拿不到焦点，
         // 上下键只能滚行、按 OK 也没有入口。换成普通 ScrollView 之后走系统的焦点搜索，
-        // 上下换卡片、左右进按钮、OK 执行，滚动位置和焦点由快照负责还原。
+        // 上下换卡片、左右进按钮、OK 执行；方向由 sourceFocus 明确指定，
+        // 不再依赖不同 TV 固件的几何搜索。滚动和焦点由快照负责还原。
         LinearLayout body=Ui.column(this);mainScroll=Ui.scroll(this,body);
         content.addView(mainScroll,new LinearLayout.LayoutParams(-1,0,1));
         body.addView(Ui.heading(this,"我的片源 · "+array.length()));
@@ -1790,6 +1880,7 @@ public final class MainActivity extends Activity {
         HorizontalScrollView toolsScroll=new HorizontalScrollView(this);
         toolsScroll.setHorizontalScrollBarEnabled(false);toolsScroll.setTag("h:sourceTools");toolsScroll.addView(tools);
         body.addView(toolsScroll);
+        sourceFocus.addTools(tools);
         body.addView(Ui.gap(this,12));
         if(array.length()==0)body.addView(Ui.label(this,"还没有片源。点上面的「添加源」手动加一个，或「订阅」填清单地址。",14,Ui.MUTED));
         for(int at=0;at<array.length();at++){
@@ -1812,37 +1903,54 @@ public final class MainActivity extends Activity {
     private View sourceCard(final JSONArray array,final JSONObject health,final int at){
         final JSONObject source=array.optJSONObject(at);
         if(source==null)return null;   // 浏览器端刚把数组改短时 ListView/循环仍可能按旧位置要一行，这里必须挡住
-        JSONObject result=health.optJSONObject(source.optString("url"));
+        JSONObject result=Probe.sourceHealth(health,source);
         final String name=source.optString("name");
         final boolean on=source.optBoolean("enabled",true);
         final String sourceKey=Subscriptions.sourceKey(source);
         LinearLayout card=Ui.panel(this);
         Ui.focusable(card,this);
-        card.setBackground(Ui.focus());
+        card.setBackground(Ui.sourceCardFocus(this));
+        card.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);
         card.setContentDescription("源 "+name);
         card.setOnClickListener(v->sourceOptions(sourceKey));
         LinearLayout line=Ui.row(this);
         line.addView(Ui.label(this,name,17,Ui.TEXT),new LinearLayout.LayoutParams(0,-2,1));
-        Button enabled=Ui.soft(this,on?"已启用":"已停用",()->{
-            try{String error=applySource("source.toggle",new JSONObject().put("key",sourceKey));if(error!=null)Ui.message(this,error);sources();}catch(Exception e){Ui.message(this,error(e));}
+        Button enabled=Ui.soft(this,on?"已启用":"已停用",()->{});
+        // Some TV firmware applies a platform button tint even to custom drawables.
+        // Remove it here so the focused deep-green/white state stays visible.
+        enabled.setBackgroundTintList(null);
+        enabled.setContentDescription("启用开关 "+name+" · "+enabled.getText());
+        enabled.setOnClickListener(view->{
+            try{
+                String failure=applySource("source.toggle",new JSONObject().put("key",sourceKey));
+                if(failure!=null){Ui.message(this,failure);return;}
+                JSONArray latest=store.array("sources");
+                JSONObject updated=latest.optJSONObject(indexOfSource(latest,sourceKey));
+                if(updated==null){sources();return;}
+                // No list reconstruction: the clicked button remains the same
+                // focus target even when several sources have identical names.
+                enabled.setText(updated.optBoolean("enabled",true)?"已启用":"已停用");
+                enabled.setContentDescription("启用开关 "+name+" · "+enabled.getText());
+            }catch(Exception e){Ui.message(this,error(e));}
         });
-        // desc 不随启用状态变：切换一次会重建页面，靠它才能把焦点还原回同一个开关
-        enabled.setContentDescription("启用开关 "+name);
         line.addView(enabled);
         card.addView(line);
-        String state=result==null?"未检测":result.optBoolean("ok")?"可连接 · "+result.optLong("millis")+" ms":"连接异常 · "+result.optString("error");
-        card.addView(Ui.label(this,(source.optString("type").equals("live")?"直播 M3U":"点播 CMS")+"  ·  "+state,13,result==null?Ui.MUTED:result.optBoolean("ok")?Ui.ACCENT:Ui.BAD));
+        String state=Probe.sourceHealthText(result);
+        card.addView(Ui.label(this,(source.optString("type").equals("live")?"直播 M3U":"点播 CMS")+"  ·  "+state,13,result==null||!result.has("endpoint")?Ui.MUTED:result.optBoolean("ok")?Ui.ACCENT:Ui.BAD));
         card.addView(Ui.gap(this,8));
         TextView address=Ui.label(this,source.optString("url"),11,Ui.MUTED);
         address.setMaxLines(1);address.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         card.addView(address);
         LinearLayout actions=Ui.row(this);
         Button edit=Ui.soft(this,"编辑",()->editSource(sourceKey));
+        edit.setBackgroundTintList(null);
         edit.setContentDescription("编辑 "+name);
         Button more=Ui.soft(this,"更多",()->sourceOptions(sourceKey));
+        more.setBackgroundTintList(null);
         more.setContentDescription("更多操作 "+name);
         actions.addView(edit);actions.addView(more);
         card.addView(actions);
+        sourceFocus.addRow(sourceKey,card,enabled,edit,more);
         return card;
     }
     private void sourceOptions(String key){
@@ -1879,19 +1987,16 @@ public final class MainActivity extends Activity {
             }catch(Exception e){Ui.message(this,error(e));return false;}
         });
     }
-    private void testSource(JSONObject source){Ui.toast(this,"正在检测…");int token=generation;tasks.add(workers.submit(()->{Probe.Session session=new Probe.Session();Catalog.Item item=new Catalog.Item();item.title=source.optString("name");item.source=source.optString("url");item.live=source.optString("type").equals("live");item.url=item.live?item.source:cmsUrl(item.source,"videolist",null,null);Probe.Result result=session.check(item,true);session.cancel();runOnUiThread(()->{JSONObject health=store.object("source-health");try{health.put(item.source,result.json());store.putObject("source-health",health);}catch(Exception ignored){}if(!current(token))return;if(page.equals("sources"))sources();Ui.message(this,result.ok?"可连接 · "+result.count+" 项 · "+result.millis+" ms":"检测失败："+result.error);});}));}
+    private void testSource(JSONObject source){Ui.toast(this,"正在检测…");int token=generation;tasks.add(workers.submit(()->{Probe.Session session=new Probe.Session();Catalog.Item item=new Catalog.Item();item.title=source.optString("name");item.source=source.optString("url");item.live=source.optString("type").equals("live");item.url=item.live?item.source:cmsUrl(item.source,"videolist",null,null);Probe.Result result=session.check(item,true);session.cancel();runOnUiThread(()->{JSONObject health=store.object("source-health");try{health.put(Probe.sourceHealthKey(result.kind,item.source),result.json());store.putObject("source-health",health);}catch(Exception ignored){}if(!current(token))return;if(page.equals("sources"))sources();Ui.message(this,Probe.sourceHealthText(result.json())+"\n仅检查一个样本流是否可达，不能保证所有线路或设备解码正常。");});}));}
     private void transfer(){UiDialog.list(this,"源配置迁移",new String[]{"导入 JSON 文件","导出完整备份","导出为 TVBox 订阅"},-1,n->{
-        Intent intent=n==0?new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE):new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,n==1?"LibreTV-App-settings.json":"LibreTV-TVBox.json");
-        try{
-            startActivityForResult(intent,n==0?21:n==1?22:23);
-        }catch(ActivityNotFoundException e){
-            // Android TV 经常不带任何文件管理器：OPEN_DOCUMENT / CREATE_DOCUMENT 没有应用能接住，
-            // 直接抛 ActivityNotFoundException。这里拦下弹提示，引导走手机网页端导入导出。
-            LinearLayout body=Ui.column(this);
-            body.addView(Ui.label(this,"这台设备上没有可用的文件管理器，系统不支持文件选择。",14,Ui.TEXT));
-            body.addView(Ui.gap(this,10));
-            body.addView(Ui.label(this,"导入导出请用手机扫「我的」页右上角的二维码，在网页上操作：片源、订阅、栏目和偏好都能从网页备份或恢复。",13,Ui.MUTED));
-            UiDialog.custom(this,"无法打开文件选择",body,null,null);
+        boolean opened=n==0?DocumentPicker.openImport(this::startActivityForResult,21):
+            DocumentPicker.openExport(this::startActivityForResult,n==1?22:23,n==1?"LibreTV-App-settings.json":"LibreTV-TVBox.json");
+        if(!opened){
+            // 旧电视可能只有 GET_CONTENT，也可能完全没有文件选择器。只打开「我的」页，
+            // 不自动开启配置服务；仍由用户在可信 Wi-Fi 上显式开启临时配对。
+            String note=n==0?"电视没有可用的文件选择器。可以在手机上导入旧版 JSON 片源清单或新版配置备份，收藏、观看记录与续播不会被覆盖。":
+                "电视没有可用的文件保存器。手机网页可以导出片源、订阅、栏目与偏好配置（不含收藏和观看记录；完整备份和 TVBox 导出仍需文件保存器）。";
+            UiDialog.confirm(this,"无法打开文件选择",note+"\n\n请回到「我的」，点「开启手机配置」，在同一可信 Wi-Fi 下扫码后进入「配置导入 / 导出」。","取消","前往我的",this::mine);
         }
     });}
     @Override protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);if(result!=RESULT_OK||data==null||data.getData()==null)return;try{
@@ -1905,41 +2010,37 @@ public final class MainActivity extends Activity {
             Ui.toast(this,"已导出 TVBox 订阅："+sites+" 个点播站点、" +lives+" 个直播源");
         }
         else if(request==21){
-            ByteArrayOutputStream out=new ByteArrayOutputStream();
+            ConfigImport.Plan plan;
             try(InputStream in=getContentResolver().openInputStream(data.getData())){
-                byte[] bytes=new byte[4096];int n;while((n=in.read(bytes))!=-1){if(out.size()+n>2*1024*1024)throw new IOException("配置超过 2 MB");out.write(bytes,0,n);}
+                plan=ConfigImport.parse(ConfigImport.read(in));
             }
-            JSONObject j=new JSONObject(out.toString("UTF-8"));
-            if(ConfigBackup.FORMAT.equals(j.optString("format"))){
-                ConfigBackup.Validated config=ConfigBackup.parse(j);
+            JSONObject j=plan.root;
+            String summary=plan.summary();
+            if(plan.versioned()){
+                ConfigBackup.Validated config=plan.config;
                 boolean full="full".equals(j.optString("backup"))&&(j.optJSONArray("favorites")!=null||j.optJSONArray("history")!=null);
-                Runnable sourceOnly=()->{config.apply(store);sources();};
+                Runnable sourceOnly=()->{plan.applyConfiguration(store);sources();};
                 if(full){
                     UiDialog.list(this,"选择恢复范围",new String[]{"仅恢复配置（保留收藏与记录）","完整恢复（覆盖收藏、记录及续播）"},0,n->{
-                        if(n==0)UiDialog.confirm(this,"恢复配置？","将替换片源、订阅与偏好，保留本机收藏和记录。","取消","恢复",sourceOnly);
+                        if(n==0)UiDialog.confirm(this,"恢复配置？","包含 "+summary+"。将替换片源、订阅与偏好，保留本机收藏、记录及续播。","取消","恢复",sourceOnly);
                         else UiDialog.confirm(this,"完整恢复备份？","本机收藏、观看记录及续播进度将被备份中的数据替换。","取消","覆盖恢复",()->{config.apply(store);store.restoreViewingData(j.optJSONArray("favorites"),j.optJSONArray("history"),j.optJSONObject("positions"));sources();});
                     });
-                }else UiDialog.confirm(this,"恢复配置？","将替换片源、订阅与偏好，保留本机收藏和记录。","取消","恢复",sourceOnly);
+                }else UiDialog.confirm(this,"恢复配置？","包含 "+summary+"。将替换片源、订阅与偏好，保留本机收藏、记录及续播。","取消","恢复",sourceOnly);
                 return;
             }
-            JSONArray imported=new JSONArray();appendSources(imported,j.optJSONArray("sources"),"vod");appendSources(imported,j.optJSONArray("liveSources"),"live");
-            JSONObject settings=j.optJSONObject("settings"),desktop=j.optJSONObject("data");
-            if(desktop!=null&&desktop.optString("libretv-settings").length()>0){JSONObject wrapped=new JSONObject(desktop.optString("libretv-settings"));settings=wrapped.optJSONObject("state");}
-            if(settings!=null){appendSources(imported,settings.optJSONArray("customAPIs"),"vod");appendSources(imported,settings.optJSONArray("liveSubscriptions"),"live");}
-            if(imported.length()==0)throw new IOException("配置中没有有效的源");
-            Runnable sourceOnly=()->{synchronized(SOURCES_LOCK){store.put("sources",imported);}sources();};
+            JSONArray imported=plan.sources;
+            Runnable sourceOnly=()->{plan.applyConfiguration(store);sources();};
             if(j.optInt("version")==1&&(j.optJSONArray("favorites")!=null||j.optJSONArray("history")!=null)){
                 UiDialog.list(this,"选择旧版备份恢复范围",new String[]{"仅导入片源（保留收藏与记录）","完整恢复（覆盖收藏、记录及续播）"},0,n->{
-                    if(n==0)UiDialog.confirm(this,"导入 "+imported.length()+" 个源？","将替换片源，本机收藏与记录不受影响。","取消","导入",sourceOnly);
+                    if(n==0)UiDialog.confirm(this,"导入 "+imported.length()+" 个源？","包含 "+summary+"。将替换片源，本机收藏、记录及续播不受影响。","取消","导入",sourceOnly);
                     else UiDialog.confirm(this,"完整恢复旧版备份？","本机收藏、观看记录及续播进度将被备份中的数据替换。","取消","覆盖恢复",()->{
                         synchronized(SOURCES_LOCK){store.put("sources",imported);if(j.optJSONObject("preferences")!=null)store.putObject("preferences",j.optJSONObject("preferences"));}
                         store.restoreViewingData(j.optJSONArray("favorites"),j.optJSONArray("history"),j.optJSONObject("positions"));sources();
                     });
                 });
-            }else UiDialog.confirm(this,"导入 "+imported.length()+" 个源？","将替换片源，本机收藏与记录不受影响。","取消","导入",sourceOnly);
+            }else UiDialog.confirm(this,"导入 "+imported.length()+" 个源？","包含 "+summary+"。将替换片源，本机收藏、记录及续播不受影响。","取消","导入",sourceOnly);
         }
     }catch(Exception e){Ui.message(this,"操作失败："+error(e));}}
-    private void appendSources(JSONArray out,JSONArray sources,String fallback)throws JSONException{if(sources==null)return;for(int n=0;n<sources.length();n++){JSONObject s=sources.optJSONObject(n);if(s==null||Catalog.httpUrl(s.optString("url"),null)==null)continue;String type=s.optString("type",fallback);out.put(new JSONObject().put("name",s.optString("name","导入的源")).put("url",s.optString("url")).put("type",type.equals("live")?"live":"vod").put("enabled",s.optBoolean("enabled",true)));}}
     private void about(){LinearLayout body=Ui.column(this);body.addView(Ui.label(this,"静观 TV · 非官方 LibreTV 客户端\n手机触屏 / Android TV 遥控器通用\n最低 Android 5.0，Android 8.0 及以上自动使用系统证书库\n\n支持 HTTP/HTTPS M3U、Apple CMS JSON 和原生 HLS/MP4 播放。量子、非凡、光速等网页分享线路会在播放前自动解析成 m3u8 直链；不支持 Spider 引擎。\n\n在线订阅：可在「源管理 → 订阅」里填写清单地址，启动时与按设定周期（默认每 6 小时，也可设为仅手动）自动同步，改源无需重装。\n\n首页推荐栏目：在「我的 → 首页推荐栏目」里可自定义栏目名称、类型（电影/剧集）与豆瓣标签，最多 20 栏。\n\nTVBox 导出：在「源管理 → 导入导出 → 导出为 TVBox 订阅」可把已启用的源导出成 TVBox 可用的 JSON 订阅。\n\n上游：LibreSpark/LibreTV\n许可：AGPL-3.0-or-later\n原生 Android 端：2026-10-25\n本软件按原样提供，不作担保。源码和许可可在仓库查看。",14,Ui.MUTED));
         UiDialog.custom(this,getString(R.string.app_name)+" "+BuildConfig.VERSION_NAME,body,"源码与许可",()->{try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse("https://github.com/wangshaojie/LibreTV-App")));}catch(ActivityNotFoundException e){Ui.message(this,"此设备未安装浏览器，请用手机或电脑访问：\nhttps://github.com/wangshaojie/LibreTV-App");}});}
     private String error(Throwable e){if(e==null)return "未知原因";return e.getMessage()==null||e.getMessage().isEmpty()?e.getClass().getSimpleName():e.getMessage();}
@@ -1956,7 +2057,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onResume(){super.onResume();foreground=true;if(store==null)return;subscriptionTimer.removeCallbacks(subscriptionTick);subscriptionTimer.post(subscriptionTick);channelHealth=store.object("channel-health");
         // 这些页面会因为数据变化（收藏、源状态）需要重建；重建后由快照把滚动位置和焦点还原回去
-        if(page.equals("favorites")||page.equals("history"))saved(page);else if(page.equals("sources"))sources();else if(page.equals("subs"))subscriptions();else if(page.equals("my"))mine();else if(page.equals("live"))filter();}
+        if(page.equals("favorites")||page.equals("history"))saved(page);else if(page.equals("sources"))sources();else if(page.equals("subs"))subscriptions();else if(page.equals("my"))mine();else if(page.equals("live"))filter();refreshSourceGraph();}
     private void restorePage(Bundle saved){if(saved==null){home();return;}String next=saved.getString("page","home");String term=saved.getString("query","");if(next.equals("vod")){vod();query.setText(term);if(!term.isEmpty())searchVod();}else if(next.equals("live")){restoreLiveIndex=saved.getInt("liveSource",0);restoreGroup=saved.getString("group","");live();query.setText(term);}else if(next.equals("sources"))sources();else if(next.equals("subs"))subscriptions();else if(next.equals("my"))mine();else if(next.equals("history")||next.equals("favorites"))saved(next);else if(next.startsWith("catalog"))browse(saved.getString("catalogType","movie"),saved.getString("catalogTag","热门"));else home();}
     @Override protected void onSaveInstanceState(Bundle out){out.putString("page",page);out.putString("query",query==null?"":query.getText().toString());out.putString("group",group);out.putInt("liveSource",liveSourceIndex);out.putString("catalogType",catalogType);out.putString("catalogTag",catalogTag);super.onSaveInstanceState(out);}
     /**
@@ -1972,6 +2073,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onPause(){foreground=false;subscriptionTimer.removeCallbacks(subscriptionTick);hideSearchQr();stopConfigServer();super.onPause();}
     @Override protected void onDestroy(){
+        graphHandler.removeCallbacks(sourceGraphRefresh);if(store!=null)store.unwatch(graphListener);
         stopConfigServer();
         generation++;
         // workers 是界面任务，离开就断；syncTasks 上可能还有一次已经在跑的网络请求，

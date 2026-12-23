@@ -5,7 +5,7 @@ name: Build APK (no signing required)
 on:
   workflow_dispatch:
   push:
-    branches: ['fix/pr15-safety-*']
+    branches: ['fix/pr15-safety-*', 'fix/issues-13-12-4-20261223']
   pull_request:
     paths: ['android/**', '.github/workflows/build-apk-quick.yml']
 

@@ -57,6 +57,8 @@ final class ConfigServer {
          * 同样是 default：只测 HTTP 协议的测试替身不必关心导出格式。
          */
         default String exportJson() { return "{}"; }
+        /** 只校验并预览旧片源/新版配置；不写入任何数据。 */
+        default JSONObject previewImport(String text)throws Exception { throw new IOException("这一版还不支持导入配置"); }
         /** 网页上传的配置文件原文；返回 null 表示已写入，否则是给用户看的错误文案。 */
         default String importJson(String text) { return "这一版还不支持导入配置"; }
     }
@@ -75,6 +77,10 @@ final class ConfigServer {
     private Thread acceptor;
     private volatile boolean running;
     private int port;
+    // Keep only a digest and an opaque confirmation id, not another copy of the imported backup.
+    // A confirmation can be used once and is bound to the exact bytes previewed in this session.
+    private byte[] pendingImportDigest;
+    private String pendingImportId;
 
     ConfigServer(Host host, boolean configuration) {
         this.host = host;
@@ -140,6 +146,7 @@ final class ConfigServer {
      */
     synchronized void stop() {
         running = false;
+        pendingImportId=null;pendingImportDigest=null;
         if (socket != null) {
             try { socket.close(); } catch (IOException ignored) { }
             socket = null;
@@ -195,7 +202,7 @@ final class ConfigServer {
             String method = parts[0], target = parts[1];
 
             int length = 0;
-            String headerToken = null;
+            String headerToken = null, confirmationId = null;
             String line;
             int headers = 0;
             while ((line = readLine(in)) != null && !line.isEmpty()) {
@@ -209,6 +216,8 @@ final class ConfigServer {
                     catch (NumberFormatException e) { respondJson(client, 400, error("请求长度无效")); return; }
                 } else if (name.equals("x-config-token")) {
                     headerToken = value;
+                } else if (name.equals("x-import-confirmation")) {
+                    confirmationId = value;
                 }
             }
             byte[] body = new byte[0];
@@ -225,12 +234,9 @@ final class ConfigServer {
             if (!authorized(pageRequest && "GET".equals(method) ? param(target, "t") : headerToken)) {
                 respondJson(client, 403, error("配对已过期，请重新扫描电视上的二维码")); return;
             }
-            if (length < 0 || length > MAX_BODY) { respondJson(client, 413, error("请求体过大")); return; }
+            int maxBody = method.equals("POST")&&(path.equals("/api/import/preview")||path.equals("/api/import"))?ConfigImport.MAX_BYTES:MAX_BODY;
+            if (length < 0 || length > maxBody) { respondJson(client, 413, error("请求体过大")); return; }
             if (length > 0) {
-                if (length > MAX_BODY) {
-                    respond(client, 413, "text/plain; charset=utf-8", utf8("请求体过大"));
-                    return;
-                }
                 body = readBody(in, length);
                 if (body.length != length) { respondJson(client, 400, error("请求体不完整")); return; }
             }
@@ -257,7 +263,21 @@ final class ConfigServer {
                 }
              } else if (path.equals("/api/export") && method.equals("GET")) {
                 respond(client, 200, "application/json; charset=utf-8", utf8(host.exportJson()));
+            } else if (path.equals("/api/import/preview") && method.equals("POST")) {
+                try {
+                    JSONObject preview = host.previewImport(new String(body, "UTF-8"));
+                    String confirmation = prepareImport(body);
+                    if (confirmation==null) { respondJson(client, 403, error("配对已过期")); return; }
+                    preview.put("ok",true).put("confirmation",confirmation);
+                    respondJson(client, 200, preview.toString());
+                } catch (Exception e) {
+                    respondJson(client, 400, error(e.getMessage()==null?"配置格式不正确":e.getMessage()));
+                }
             } else if (path.equals("/api/import") && method.equals("POST")) {
+                // Preview first; no writes for changed, stale, absent or replayed confirmations.
+                if (!consumeImport(body,confirmationId)) {
+                    respondJson(client, 409, error("请重新选择文件、预览并确认导入")); return;
+                }
                 String failure = host.importJson(new String(body, "UTF-8"));
                 if (failure == null) {
                     host.onChanged();
@@ -295,6 +315,26 @@ final class ConfigServer {
         } finally {
             try { client.close(); } catch (IOException ignored) { }
         }
+    }
+
+    private static byte[] digest(byte[] body) {
+        try { return MessageDigest.getInstance("SHA-256").digest(body); }
+        catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+    }
+    private synchronized String prepareImport(byte[] body) {
+        if (!active()) return null;
+        byte[] secret=new byte[24];RANDOM.nextBytes(secret);
+        StringBuilder hex=new StringBuilder();
+        for(byte b:secret)hex.append(String.format(java.util.Locale.US,"%02x",b&255));
+        pendingImportDigest=digest(body);
+        pendingImportId=hex.toString();
+        return pendingImportId;
+    }
+    private synchronized boolean consumeImport(byte[] body,String id) {
+        if (!active()||id==null||pendingImportId==null||!pendingImportId.equals(id)
+            ||pendingImportDigest==null||!MessageDigest.isEqual(pendingImportDigest,digest(body))) return false;
+        pendingImportId=null;pendingImportDigest=null;
+        return true;
     }
 
     private String state() {
@@ -422,6 +462,7 @@ final class ConfigServer {
         if (code == 400) return "Bad Request";
         if (code == 403) return "Forbidden";
         if (code == 404) return "Not Found";
+        if (code == 409) return "Conflict";
         if (code == 413) return "Payload Too Large";
         if (code == 500) return "Internal Server Error";
         if (code == 501) return "Not Implemented";
@@ -727,7 +768,7 @@ final class ConfigServer {
             + "  head(\"配置导入 / 导出\",\"整包带走片源、订阅、栏目和偏好；收藏与观看记录不包含在内\",true);\n"
             + "  var html='<div class=\"card\"><div class=\"row\"><button class=\"primary\" id=\"down\">下载配置文件</button><button id=\"uploadPick\">上传配置文件</button></div>'\n"
             + "   +'<input type=\"file\" id=\"uploadFile\" accept=\"application/json,.json\" hidden>'\n"
-            + "   +'<p class=\"note\">导出的是片源、订阅与推荐偏好，换机或重装后在这里上传新版配置备份就能恢复。收藏、观看记录、续播进度的数据不会被导出，也不会被覆盖。</p><div class=\"note\" id=\"trnote\"></div></div>';\n"
+            + "   +'<p class=\"note\">导出的是片源、订阅与推荐偏好。上传新版配置备份可恢复配置；旧版 JSON、LibreTV 片源清单或 Windows 配置仅导入片源。请预览并确认替换范围；收藏、观看记录、续播进度不会被覆盖。</p><div class=\"note\" id=\"trnote\"></div></div>';\n"
             + "  $(\"main\").innerHTML=html;\n"
             + "  $(\"down\").onclick=function(){\n"
             + "    fetch(\"/api/export\",{headers:{\"X-Config-Token\":TOKEN}}).then(function(r){\n"
@@ -741,14 +782,29 @@ final class ConfigServer {
             + "  };\n"
             + "  $(\"uploadPick\").onclick=function(){$(\"uploadFile\").click();};\n"
             + "  $(\"uploadFile\").onchange=function(){\n"
-            + "    var f=$(\"uploadFile\").files[0];if(!f)return;\n"
+            + "    var input=$(\"uploadFile\"),f=input.files[0];if(!f)return;\n"
+            + "    input.value=\"\"; // Cancelled or failed imports can select the same file again.\n"
+            + "    var note=$(\"trnote\"),pick=$(\"uploadPick\");\n"
+            + "    if(f.size>2*1024*1024){note.textContent=\"配置超过 2 MB\";return;}\n"
+            + "    pick.disabled=true;note.textContent=\"正在验证配置...\";\n"
             + "    var reader=new FileReader();\n"
+            + "    function finish(){pick.disabled=false;}\n"
+            + "    reader.onerror=function(){note.textContent=\"读取文件失败\";finish();};\n"
             + "    reader.onload=function(){\n"
-            + "      if(!confirm(\"用这份配置覆盖电视上的同名配置？收藏和观看记录不受影响。\"))return;\n"
-            + "      fetch(\"/api/import\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\",\"X-Config-Token\":TOKEN},body:String(reader.result)})\n"
+            + "      var content=String(reader.result),headers={\"Content-Type\":\"application/json\",\"X-Config-Token\":TOKEN};\n"
+            + "      fetch(\"/api/import/preview\",{method:\"POST\",headers:headers,body:content})\n"
             + "       .then(function(r){return r.json();})\n"
-            + "       .then(function(j){$(\"trnote\").textContent=j.ok?\"已导入，电视上的配置已经更新\":(j.error||\"导入失败\");if(j.ok){lastSig=\"\";load();}})\n"
-            + "       .catch(function(){$(\"trnote\").textContent=\"网络中断，重试一次\";});\n"
+            + "       .then(function(j){\n"
+            + "         if(!j.ok){note.textContent=j.error||\"验证失败\";finish();return;}\n"
+            + "         var scope=j.kind===\"config\"?\"将替换电视上的片源、订阅与推荐偏好。\":\"将替换电视上的片源，保留订阅与偏好设置。\";\n"
+            + "         var count=j.vod+\" 个点播源、\"+j.live+\" 个直播源\"+(j.duplicates?\"（已去除 \"+j.duplicates+\" 个重复源）\":\"\");\n"
+            + "         if(j.kind===\"config\")count+=\"、\"+j.subscriptions+\" 个订阅\";\n"
+            + "         if(!confirm(\"文件包含 \"+count+\"。\\n\"+scope+\"\\n收藏、观看记录、续播进度不受影响。确认导入？\")){note.textContent=\"已取消，电视设置没有变化\";finish();return;}\n"
+            + "         headers[\"X-Import-Confirmation\"]=j.confirmation;\n"
+            + "         return fetch(\"/api/import\",{method:\"POST\",headers:headers,body:content}).then(function(r){return r.json();})\n"
+            + "          .then(function(result){note.textContent=result.ok?\"已导入，电视上的配置已经更新\":(result.error||\"导入失败\");finish();if(result.ok){lastSig=\"\";load();}});\n"
+            + "       })\n"
+            + "       .catch(function(){note.textContent=\"网络中断，请重新预览确认\";finish();});\n"
             + "    };\n"
             + "    reader.readAsText(f);\n"
             + "  };\n"

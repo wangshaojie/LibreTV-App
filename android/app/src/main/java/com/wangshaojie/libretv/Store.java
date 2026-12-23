@@ -36,14 +36,52 @@ public final class Store {
     private static String sourceKey(JSONObject s){return s.optString("type")+":"+s.optString("url").replaceAll("/+$","");}
     private static JSONArray asset(Context context,String name)throws Exception{try(InputStream in=context.getAssets().open(name)){ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)out.write(b,0,n);return new JSONArray(out.toString("UTF-8"));}}
     public JSONArray array(String name){try{return new JSONArray(prefs.getString(name,"[]"));}catch(Exception e){return new JSONArray();}}
-    public void put(String name,JSONArray data){prefs.edit().putString(name,data.toString()).apply();}
+    public void put(String name,JSONArray data){
+        if(!"sources".equals(name)){prefs.edit().putString(name,data.toString()).apply();return;}
+        synchronized(Subscriptions.LOCK){
+            SharedPreferences.Editor editor=prefs.edit().putString(name,data.toString());
+            if(!SourceGraph.signature(array(name),"vod").equals(SourceGraph.signature(data,"vod")))pruneDiscover(editor,data,object("preferences"));
+            editor.apply();
+        }
+    }
+    private void invalidateDiscover(SharedPreferences.Editor editor){
+        for(String key:prefs.getAll().keySet())if(key.startsWith("discover:"))editor.remove(key);
+    }
+    /** Keep usable stale cards as fallback and pure Douban results as fresh.
+     * Source-backed caches must refresh against the new graph before another
+     * fresh lifetime, while disabled/removed origins are removed atomically. */
+    private void pruneDiscover(SharedPreferences.Editor editor,JSONArray sources,JSONObject preferences){
+        for(String key:prefs.getAll().keySet())if(key.startsWith("discover:")){
+            List<Catalog.Item> old=cached(key);
+            boolean sourceBacked=false;
+            for(Catalog.Item item:old)if(!item.source.isEmpty()){sourceBacked=true;break;}
+            if(!sourceBacked&&!"cms".equals(SourceGraph.discoverMode(preferences)))continue;
+            List<Catalog.Item> keep=SourceGraph.recommendations(sources,preferences,old);
+            if(keep.isEmpty()){editor.remove(key);continue;}
+            JSONArray items=new JSONArray();for(Catalog.Item item:keep)items.put(item.json());
+            try{editor.putString(key,new JSONObject().put("time",0L).put("items",items).toString());}
+            catch(JSONException ignored){editor.remove(key);}
+        }
+    }
+    void watch(SharedPreferences.OnSharedPreferenceChangeListener listener){prefs.registerOnSharedPreferenceChangeListener(listener);}
+    void unwatch(SharedPreferences.OnSharedPreferenceChangeListener listener){prefs.unregisterOnSharedPreferenceChangeListener(listener);}
     public JSONObject object(String name){try{return new JSONObject(prefs.getString(name,"{}"));}catch(Exception e){return new JSONObject();}}
-    public void putObject(String name,JSONObject data){prefs.edit().putString(name,data.toString()).apply();}
+    public void putObject(String name,JSONObject data){
+        if(!"preferences".equals(name)){prefs.edit().putString(name,data.toString()).apply();return;}
+        synchronized(Subscriptions.LOCK){
+            SharedPreferences.Editor editor=prefs.edit().putString(name,data.toString());
+            if(!SourceGraph.discoverMode(object(name)).equals(SourceGraph.discoverMode(data)))invalidateDiscover(editor);
+            editor.apply();
+        }
+    }
     /** Apply a validated configuration as a single preference transaction; never touch viewing data. */
     void replaceConfig(JSONArray sources,JSONArray subscriptions,JSONObject preferences){
         synchronized(Subscriptions.LOCK){
-            prefs.edit().putString("sources",sources.toString()).putString(Subscriptions.KEY,subscriptions.toString())
-                .putString("preferences",preferences.toString()).remove(Subscriptions.SYNCED).apply();
+            SharedPreferences.Editor editor=prefs.edit().putString("sources",sources.toString()).putString(Subscriptions.KEY,subscriptions.toString())
+                .putString("preferences",preferences.toString()).remove(Subscriptions.SYNCED);
+            if(!SourceGraph.discoverMode(object("preferences")).equals(SourceGraph.discoverMode(preferences)))invalidateDiscover(editor);
+            else if(!SourceGraph.signature(array("sources"),"vod").equals(SourceGraph.signature(sources,"vod")))pruneDiscover(editor,sources,preferences);
+            editor.apply();
         }
     }
     /** Separate explicitly-confirmed viewing-data restoration path. */
