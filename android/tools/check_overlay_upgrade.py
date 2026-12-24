@@ -4,8 +4,8 @@ Only synthetic fixtures are written. No release signing secrets or real user dat
 import argparse
 import json
 import re
-import shlex
 import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -24,7 +24,9 @@ SOURCES = [dict(type="vod", name="验收源", url=SOURCE, enabled=True),
 
 def adb(*args, data=None, timeout=90):
     result = subprocess.run(["adb", *args], input=data, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, check=True, timeout=timeout)
+                            stderr=subprocess.STDOUT, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(f"adb {args[0]} failed ({result.returncode}): {result.stdout.decode('utf-8', 'replace')}")
     return result.stdout
 
 def shell(*args):
@@ -83,10 +85,19 @@ def seed():
     data = ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
     shell("run-as", PKG, "mkdir", "-p", "shared_prefs")
     temp = PREFS + ".fixture"
-    # Pass the small controlled XML inline using a quoted heredoc. This avoids
-    # adb exec-in ending the stream before the TV emulator consumes all bytes.
-    command = f"cat > {temp} <<'FIXTURE_EOF'\n{data.decode('utf-8')}FIXTURE_EOF"
-    shell(f"run-as {PKG} sh -c {shlex.quote(command)}")
+    # adb push is a file transfer rather than a shell stdin stream. The
+    # temporary file is only synthetic CI data and is removed immediately.
+    remote = "/data/local/tmp/libretv-upgrade-fixture.xml"
+    with tempfile.TemporaryDirectory() as directory:
+        local = Path(directory) / "fixture.xml"
+        local.write_bytes(data)
+        adb("push", str(local), remote)
+    try:
+        shell("chmod", "644", remote)
+        assert adb("exec-out", "cat", remote) == data, "adb push fixture differs"
+        shell("run-as", PKG, "cp", remote, temp)
+    finally:
+        shell("rm", "-f", remote)
     # Verify transfer completed, then publish the fixture atomically.
     actual = adb("exec-out", "run-as", PKG, "cat", temp)
     assert actual == data, f"Incomplete fixture transfer: expected {len(data)} bytes, read {len(actual)}; head={actual[:100]!r}"
