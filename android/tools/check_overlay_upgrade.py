@@ -4,6 +4,7 @@ Only synthetic fixtures are written. No release signing secrets or real user dat
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import time
 import xml.etree.ElementTree as ET
@@ -79,13 +80,16 @@ def seed():
         ET.SubElement(root, "string", name=key).text = json.dumps(value, ensure_ascii=False)
     ET.SubElement(root, "boolean", name="presets-1.0.1", value="true")
     ET.SubElement(root, "long", name="position:" + MEDIA, value="12345")
-    data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    data = ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
     shell("run-as", PKG, "mkdir", "-p", "shared_prefs")
     temp = PREFS + ".fixture"
-    adb("exec-in", f"run-as {PKG} sh -c 'cat > {temp}'", data=data)
+    # Pass the small controlled XML inline using a quoted heredoc. This avoids
+    # adb exec-in ending the stream before the TV emulator consumes all bytes.
+    command = f"cat > {temp} <<'FIXTURE_EOF'\n{data.decode('utf-8')}FIXTURE_EOF"
+    shell(f"run-as {PKG} sh -c {shlex.quote(command)}")
     # Verify transfer completed, then publish the fixture atomically.
     actual = adb("exec-out", "run-as", PKG, "cat", temp)
-    assert actual == data, "Incomplete synthetic preference fixture transfer"
+    assert actual == data, f"Incomplete fixture transfer: expected {len(data)} bytes, read {len(actual)}; head={actual[:100]!r}"
     shell("run-as", PKG, "mv", temp, PREFS)
     expect_preserved()
 
