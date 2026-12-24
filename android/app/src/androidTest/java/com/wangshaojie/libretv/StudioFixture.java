@@ -10,14 +10,15 @@ import org.json.*;
 
 /** Local-only synthetic catalogue, posters and media. Never included in release APKs. */
 final class StudioFixture implements AutoCloseable {
-    final ServerSocket server;final String base;private final ExecutorService workers=Executors.newFixedThreadPool(4);private final byte[] video;
+    final ServerSocket server;final String base;private final ExecutorService workers=Executors.newFixedThreadPool(4);private final byte[] video,segment;
     final CountDownLatch cmsSlowEntered=new CountDownLatch(1),cmsSlowRelease=new CountDownLatch(1);
     final CountDownLatch switchSlowEntered=new CountDownLatch(1),switchSlowRelease=new CountDownLatch(1),switchResponseSent=new CountDownLatch(1);
+    final java.util.concurrent.atomic.AtomicInteger expiredManifestRequests=new java.util.concurrent.atomic.AtomicInteger(),freshManifestRequests=new java.util.concurrent.atomic.AtomicInteger();
     final java.util.concurrent.atomic.AtomicInteger switchBadMediaRequests=new java.util.concurrent.atomic.AtomicInteger();
     final java.util.concurrent.atomic.AtomicInteger disabledRequests=new java.util.concurrent.atomic.AtomicInteger();
     final java.util.concurrent.atomic.AtomicInteger searchRequests=new java.util.concurrent.atomic.AtomicInteger();
     final java.util.concurrent.atomic.AtomicInteger preservedRequests=new java.util.concurrent.atomic.AtomicInteger();
-    StudioFixture(Context tests)throws Exception{server=new ServerSocket(0,16,InetAddress.getByName("127.0.0.1"));base="http://127.0.0.1:"+server.getLocalPort();try(InputStream in=tests.getAssets().open("sample.mp4");ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)out.write(b,0,n);video=out.toByteArray();}Thread accept=new Thread(()->{while(!server.isClosed())try{Socket socket=server.accept();workers.execute(()->serve(socket));}catch(Exception e){break;}},"studio-http");accept.setDaemon(true);accept.start();}
+    StudioFixture(Context tests)throws Exception{server=new ServerSocket(0,16,InetAddress.getByName("127.0.0.1"));base="http://127.0.0.1:"+server.getLocalPort();try(InputStream in=tests.getAssets().open("sample.mp4");ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)out.write(b,0,n);video=out.toByteArray();}try(InputStream in=tests.getAssets().open("sample.ts");ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[4096];int n;while((n=in.read(b))!=-1)out.write(b,0,n);segment=out.toByteArray();}Thread accept=new Thread(()->{while(!server.isClosed())try{Socket socket=server.accept();workers.execute(()->serve(socket));}catch(Exception e){break;}},"studio-http");accept.setDaemon(true);accept.start();}
     List<Catalog.Item> posters(String type){List<Catalog.Item> out=new ArrayList<>();for(int n=0;n<16;n++){Catalog.Item i=new Catalog.Item();i.title=(type.equals("movie")?"光影纪事 ":"山海之间 ")+(n+1);i.poster=base+"/poster"+(n%5)+".png";i.category=type.equals("movie")?"电影":"剧集";i.source=film().source;i.sourceName=film().sourceName;i.vodId=String.valueOf(n+1);i.rating=n%2==0?"8.6":"9.1";i.remarks=type.equals("movie")?"2026 · 精选电影":"更新至第 12 集";out.add(i);}return out;}
     Catalog.Item film(){Catalog.Item item=new Catalog.Item();item.title="光影纪事";item.poster=base+"/poster0.png";item.source=base+"/cms?token=keep";item.sourceName="本地验证源";item.vodId="42";item.year="2026";item.category="剧情片";item.remarks="高清";item.summary="本地测试片目，用于验证界面布局、选集和播放器，不作为线上推荐。";return item;}
     JSONArray sources()throws Exception{return new JSONArray().put(new JSONObject().put("name","本地验证源").put("type","vod").put("url",base+"/cms?token=keep")).put(new JSONObject().put("name","本地直播订阅").put("type","live").put("url",base+"/subscription.m3u")).put(new JSONObject().put("name","异常示例").put("type","live").put("url",base+"/missing"));}
@@ -69,6 +70,17 @@ final class StudioFixture implements AutoCloseable {
         else if(path.startsWith("/media.m3u8")){type="application/vnd.apple.mpegurl";bytes="#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXTINF:8,\nseg.ts\n#EXT-X-ENDLIST\n".getBytes("UTF-8");}
         else if(path.startsWith("/seg.ts")){type="video/mp2t";bytes=new byte[188*3];for(int n=0;n<3;n++)bytes[n*188]=0x47;}
         else if(path.startsWith("/video.mp4")){type="video/mp4";bytes=video;if(range.startsWith("bytes=")){String[] parts=range.substring(6).split("-",-1);int start=Integer.parseInt(parts[0]),end=parts.length>1&&!parts[1].isEmpty()?Integer.parseInt(parts[1]):video.length-1;end=Math.min(end,video.length-1);bytes=Arrays.copyOfRange(video,start,end+1);code=206;extra="Content-Range: bytes "+start+"-"+end+"/"+video.length+"\r\n";}}
+        else if(path.startsWith("/switch-share")){
+            type="text/html";int generation=switchBadMediaRequests.get()>0?2:1;
+            bytes=("<html><script>const url = '"+base+"/switch-token.m3u8?generation="+generation+"';</script></html>").getBytes("UTF-8");
+        }
+        else if(path.startsWith("/switch-token.m3u8")){
+            type="application/vnd.apple.mpegurl";
+            boolean old=path.contains("generation=1");
+            if(old&&switchBadMediaRequests.get()>0){expiredManifestRequests.incrementAndGet();code=403;bytes="expired".getBytes("UTF-8");}
+            else{if(!old)freshManifestRequests.incrementAndGet();bytes="#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:8\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:8.0,\nswitch-segment.ts\n#EXT-X-ENDLIST\n".getBytes("UTF-8");}
+        }
+        else if(path.startsWith("/switch-segment.ts")){type="video/mp2t";bytes=segment;}
         else if(path.startsWith("/html")){type="text/html";bytes="<html>Not a stream</html>".getBytes("UTF-8");}
         else if(path.startsWith("/slow")){Thread.sleep(10000);bytes="late".getBytes("UTF-8");}
         else{if(path.startsWith("/invalid.mp4?route=bad"))switchBadMediaRequests.incrementAndGet();code=404;bytes="not found".getBytes("UTF-8");}

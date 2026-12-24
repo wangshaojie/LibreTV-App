@@ -1152,7 +1152,10 @@ public final class PlayerActivity extends Activity {
         // used the existing player; rollback also reuses it (old TV codecs).
         try{
             if(pending.oldPlaybackUrl!=null&&!pending.oldPlaybackUrl.isEmpty()){
-                triedResolution=pending.oldResolution!=null;prepareMedia(original,pending.oldPlaybackUrl,pending.oldResolution);
+                // A signed/temporary playback URL may have expired while the target
+                // was being tried. Let handleError re-resolve the original page once;
+                // resolveThenPrepare marks triedResolution before its bounded attempt.
+                triedResolution=false;prepareMedia(original,pending.oldPlaybackUrl,pending.oldResolution);
             }else prepareCurrent();
         }catch(Exception e){
             connecting=false;setStatus("恢复原线路失败，可按「重试」重新连接。");showErrorActions();showPanel(true);

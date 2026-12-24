@@ -52,7 +52,14 @@ jobs:
           grep -q "name='com.wangshaojie.libretv'" <<< "$badging"
           cert="$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$apk")"
           printf '%s\n' "$cert"
-          if grep -qi 'CN=Android Debug' <<< "$cert"; then echo "Refusing debug certificate"; exit 1; fi
+          # Pin the production signer from the published Android 2.0.24 APK.
+          # A different non-debug certificate still cannot upgrade installed apps.
+          expected_cert=4d2a2082f007fb048dfd0ef02d173046f6b2337add3d21bbcc5fc8437c6d7c6d
+          actual_cert="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<< "$cert")"
+          [[ "$actual_cert" == "$expected_cert" ]]
+          grep -q "^Number of signers: 1$" <<< "$cert"
+          version_code="$(sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" <<< "$badging" | head -1)"
+          [[ "$version_code" =~ ^[0-9]+$ ]] && (( version_code > 29 ))
           echo "version=$version" >> "$GITHUB_OUTPUT"
           cp "$apk" "android-release/LibreTV-App-Android-v${version}-universal-android5.apk"
           git archive --format=zip --output="android-release/LibreTV-App-Android-v${version}-Source.zip" HEAD
@@ -119,7 +126,7 @@ jobs:
             android/app/build/outputs/androidTest-results/
             android/screenshots/
   publish:
-    if: inputs.publish
+    if: inputs.publish && github.ref == 'refs/heads/main'
     needs: [build, device-test]
     runs-on: ubuntu-latest
     permissions:

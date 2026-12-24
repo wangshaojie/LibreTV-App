@@ -76,6 +76,35 @@ public class RouteSwitchRegressionTest {
             for(Catalog.Item item:store.items("history"))assertNotEquals("Failed trial must not enter history",bad,item.source);
         }finally{finish(activity);restore(prefs,saved);}
     }
+    @Test public void expiredResolvedUrlRefreshesOnceAfterFailedSwitch()throws Exception{
+        SharedPreferences prefs=target.getSharedPreferences("libretv",Context.MODE_PRIVATE);Map<String,?> saved=prefs.getAll();
+        PlayerActivity activity=null;
+        try(StudioFixture fixture=new StudioFixture(inst.getContext())){
+            Store store=configure(fixture);store.setVodPlaybackSpeed(1.25f);
+            List<Catalog.Item> old=oldPlaylist(fixture);Catalog.Item original=old.get(1);
+            original.url=fixture.base+"/switch-share";store.remember(original,1800);
+            activity=start(old,1);final PlayerActivity a=activity;
+            await(()->ready(a)&&field(a,"boundResolution")!=null,25000);
+            ExoPlayer[] instance={null};long[] position={0};
+            inst.runOnMainSync(()->{instance[0]=player(a);instance[0].pause();instance[0].seekTo(1800);});
+            await(()->ready(a)&&!player(a).getPlayWhenReady()&&Math.abs(player(a).getCurrentPosition()-1800)<500,12000);
+            inst.runOnMainSync(()->position[0]=player(a).getCurrentPosition());
+            openSwitch(a);clickDialog(a,"3. 故障");
+            await(()->hasDialogText(a,"直连线路 · 直连 · 第02集"),10000);
+            clickDialog(a,"直连线路 · 直连 · 第02集");
+            await(()->fixture.expiredManifestRequests.get()>0&&fixture.freshManifestRequests.get()>0
+                &&routeCommitted(a,sourceUrl(fixture,"a"))&&boundUrlOnMain(a).equals(original.url),30000);
+            inst.runOnMainSync(()->{
+                assertSame(instance[0],player(a));assertFalse(player(a).getPlayWhenReady());
+                assertEquals(1.25f,player(a).getPlaybackParameters().speed,0.001f);
+                assertTrue(Math.abs(player(a).getCurrentPosition()-position[0])<800);
+                assertTrue(((String)field(a,"boundPlaybackUrl")).contains("generation=2"));
+            });
+            for(Catalog.Item item:store.items("history"))assertNotEquals("Failed trial in history",sourceUrl(fixture,"bad"),item.source);
+            assertEquals(original.url,store.items("history").get(0).url);
+        }finally{finish(activity);restore(prefs,saved);}
+    }
+    private static String boundUrlOnMain(PlayerActivity a){return bound(a)==null?"":bound(a).url;}
     @Test public void cancellingAndActivityRecreationDiscardSlowLookup()throws Exception{
         SharedPreferences prefs=target.getSharedPreferences("libretv",Context.MODE_PRIVATE);Map<String,?> saved=prefs.getAll();
         PlayerActivity activity=null;

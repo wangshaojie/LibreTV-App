@@ -139,7 +139,11 @@ final class UiDialog {
         if (items.length > 6) {
             ScrollView scroll = new ScrollView(a);
             scroll.addView(column);
-            body.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
+            // Reserve space for the title, action button and panel padding.
+            // WRAP_CONTENT alone can consume the whole dialog with long episode lists.
+            int viewport = Math.max(Ui.dp(a, 96), a.getResources().getDisplayMetrics().heightPixels - Ui.dp(a, 190));
+            int estimatedContent = items.length * Ui.dp(a, 60);
+            body.addView(scroll, new LinearLayout.LayoutParams(-1, Math.min(viewport, estimatedContent)));
         } else {
             body.addView(column, new LinearLayout.LayoutParams(-1, -2));
         }
