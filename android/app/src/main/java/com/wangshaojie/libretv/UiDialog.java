@@ -11,6 +11,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -138,6 +139,13 @@ final class UiDialog {
         }
         if (items.length > 6) {
             ScrollView scroll = new ScrollView(a);
+            if (tv) {
+                // The children are the focus targets. ScrollView still scrolls
+                // to focused children, but must not intercept the D-pad focus.
+                scroll.setFocusable(false);
+                scroll.setFocusableInTouchMode(false);
+                scroll.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+            }
             scroll.addView(column);
             // Reserve space for the title, action button and panel padding.
             // WRAP_CONTENT alone can consume the whole dialog with long episode lists.
@@ -170,8 +178,21 @@ final class UiDialog {
         buttons.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         buttons.addView(close);
         body.addView(buttons);
+        // Select the safe default before attaching the dialog as well as after
+        // its initial layout. ScrollView otherwise may win the initial focus.
+        if (tv) close.requestFocus();
         holder[0] = present(a, body);
         close.requestFocus();
+        if (tv) {
+            if (close.isLaidOut()) close.post(()->{if(holder[0].isShowing())close.requestFocus();});
+            else close.getViewTreeObserver().addOnGlobalLayoutListener(new ViewTreeObserver.OnGlobalLayoutListener(){
+                @Override public void onGlobalLayout(){
+                    if (!close.isLaidOut()) return;
+                    close.getViewTreeObserver().removeOnGlobalLayoutListener(this);
+                    close.post(()->{if(holder[0].isShowing())close.requestFocus();});
+                }
+            });
+        }
         close.setOnClickListener(v -> holder[0].dismiss());
         return holder[0];
     }

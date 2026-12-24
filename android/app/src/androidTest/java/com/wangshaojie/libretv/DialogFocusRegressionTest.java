@@ -26,15 +26,15 @@ public class DialogFocusRegressionTest {
         try{
             inst.setInTouchMode(false);
             inst.runOnMainSync(()->dialog[0]=UiDialog.list(a,"长列表验收",labels,0,n->selected[0]=n));
-            await(()->dialog[0].getWindow().getDecorView().hasWindowFocus());
+            await("window focus",dialog[0],()->dialog[0].getWindow().getDecorView().hasWindowFocus());
             if(Ui.tv(a)){
                 // Close remains reachable and visible, then navigate upward across
                 // viewport boundaries. Never select a row programmatically on TV.
-                await(()->focused(dialog[0],"关闭"));
+                await("initial Close",dialog[0],()->focused(dialog[0],"关闭")&&visible(dialog[0],"关闭"));
                 press(KeyEvent.KEYCODE_DPAD_UP);
-                await(()->focused(dialog[0],labels[15])&&visible(dialog[0],labels[15]));
-                for(int n=14;n>=1;n--){final String expected=labels[n];press(KeyEvent.KEYCODE_DPAD_UP);await(()->focused(dialog[0],expected)&&visible(dialog[0],expected));}
-                press(KeyEvent.KEYCODE_DPAD_DOWN);await(()->focused(dialog[0],labels[2])&&visible(dialog[0],labels[2]));
+                await("last row after UP",dialog[0],()->focused(dialog[0],labels[15])&&visible(dialog[0],labels[15]));
+                for(int n=14;n>=1;n--){final String expected=labels[n];press(KeyEvent.KEYCODE_DPAD_UP);await("UP to "+expected,dialog[0],()->focused(dialog[0],expected)&&visible(dialog[0],expected));}
+                press(KeyEvent.KEYCODE_DPAD_DOWN);await("DOWN to row 3",dialog[0],()->focused(dialog[0],labels[2])&&visible(dialog[0],labels[2]));
                 press(KeyEvent.KEYCODE_DPAD_CENTER);
             }else{
                 inst.runOnMainSync(()->{
@@ -43,11 +43,11 @@ public class DialogFocusRegressionTest {
                     assertTrue(row.performClick());
                 });
             }
-            await(()->!dialog[0].isShowing());assertEquals(2,selected[0]);
+            await("selected and dismissed",dialog[0],()->!dialog[0].isShowing());assertEquals(2,selected[0]);
             inst.runOnMainSync(()->dialog[0]=UiDialog.list(a,"长列表取消",labels,0,n->selected[0]=n));
-            await(()->dialog[0].getWindow().getDecorView().hasWindowFocus());
+            await("window focus",dialog[0],()->dialog[0].getWindow().getDecorView().hasWindowFocus());
             press(KeyEvent.KEYCODE_BACK);
-            await(()->!dialog[0].isShowing()&&a.hasWindowFocus());assertEquals(2,selected[0]);
+            await("Back return focus",dialog[0],()->!dialog[0].isShowing()&&a.hasWindowFocus());assertEquals(2,selected[0]);
             if(Ui.tv(a))inst.runOnMainSync(()->assertNotNull(a.getCurrentFocus()));
         }finally{inst.runOnMainSync(()->{if(dialog[0]!=null)dialog[0].dismiss();a.finish();});inst.waitForIdleSync();}
     }
@@ -56,5 +56,8 @@ public class DialogFocusRegressionTest {
     private static View find(View view,String label){if(view instanceof TextView&&label.contentEquals(((TextView)view).getText()))return view;if(view instanceof ViewGroup){ViewGroup group=(ViewGroup)view;for(int n=0;n<group.getChildCount();n++){View found=find(group.getChildAt(n),label);if(found!=null)return found;}}return null;}
     private void press(int key){inst.sendKeyDownUpSync(key);inst.waitForIdleSync();}
     private interface Check{boolean ok();}
-    private void await(Check check)throws Exception{long deadline=System.currentTimeMillis()+5000;boolean[] passed={false};do{inst.runOnMainSync(()->passed[0]=check.ok());if(passed[0])return;Thread.sleep(100);}while(System.currentTimeMillis()<deadline);assertTrue("Long list focus/visibility did not settle",passed[0]);}
+    private void await(String stage,Dialog dialog,Check check)throws Exception{long deadline=System.currentTimeMillis()+5000;boolean[] passed={false};do{inst.runOnMainSync(()->passed[0]=check.ok());if(passed[0])return;Thread.sleep(100);}while(System.currentTimeMillis()<deadline);
+        String[] actual={"none"};inst.runOnMainSync(()->{View focus=dialog.getCurrentFocus();if(focus!=null){actual[0]=focus.toString();if(focus instanceof TextView)actual[0]+=" "+((TextView)focus).getText();else if(focus instanceof ViewGroup){ViewGroup group=(ViewGroup)focus;for(int n=0;n<group.getChildCount();n++)if(group.getChildAt(n) instanceof TextView)actual[0]+=" "+((TextView)group.getChildAt(n)).getText();}}});
+        fail(stage+" focus/visibility did not settle; actual="+actual[0]);
+    }
 }
