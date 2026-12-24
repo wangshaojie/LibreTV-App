@@ -104,11 +104,19 @@ final class UiDialog {
         LinearLayout body = shell(a, title);
         final Dialog[] holder = new Dialog[1];
         LinearLayout column = Ui.column(a);
+        final boolean tv = Ui.tv(a);
+        final View[] focusRows = new View[items.length];
         for (int n = 0; n < items.length; n++) {
             final int index = n;
             LinearLayout row = Ui.row(a);
             row.setBackground(Ui.focus());
             row.setFocusable(true);
+            if (tv) {
+                row.setFocusableInTouchMode(true);
+                row.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+                row.setId(View.generateViewId());
+                focusRows[n] = row;
+            }
             row.setClickable(true);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(Ui.dp(a, 16), Ui.dp(a, 13), Ui.dp(a, 16), Ui.dp(a, 13));
@@ -137,6 +145,23 @@ final class UiDialog {
         }
         body.addView(Ui.gap(a, 16));
         final Button close = Ui.outline(a, "关闭", () -> {});
+        if (tv) {
+            // The right-aligned Close button and wide list rows do not form a
+            // reliable geometric focus chain on Android TV. Link both directions
+            // explicitly, including the list/ScrollView boundary.
+            close.setId(View.generateViewId());
+            close.setFocusableInTouchMode(true);
+            close.setNextFocusDownId(close.getId());
+            if (focusRows.length > 0) {
+                close.setNextFocusUpId(focusRows[focusRows.length - 1].getId());
+                for (int n = 0; n < focusRows.length; n++) {
+                    View row = focusRows[n];
+                    row.setNextFocusUpId(focusRows[Math.max(0, n - 1)].getId());
+                    row.setNextFocusDownId(n + 1 < focusRows.length
+                            ? focusRows[n + 1].getId() : close.getId());
+                }
+            }
+        }
         LinearLayout buttons = Ui.row(a);
         buttons.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         buttons.addView(close);
