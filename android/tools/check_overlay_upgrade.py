@@ -68,8 +68,9 @@ def expect_preserved():
         assert all(matched[0].get(k) == v for k, v in expected.items()), f"Source changed: {expected['name']}"
 
 def seed():
-    # Preserve the release's own preference schema. Write after stopping the
-    # baseline process, so a cached SharedPreferences instance cannot overwrite it.
+    # Seed a fresh baseline install before its first launch. In particular,
+    # TV boot can leave asynchronous first-launch SharedPreferences writes in
+    # flight; overwriting an initialized XML file risks racing its writer.
     shell("am", "force-stop", PKG)
     root = ET.Element("map")
     for key, value in dict(sources=SOURCES, favorites=[ITEM], history=[ITEM],
@@ -80,7 +81,12 @@ def seed():
     ET.SubElement(root, "long", name="position:" + MEDIA, value="12345")
     data = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     shell("run-as", PKG, "mkdir", "-p", "shared_prefs")
-    adb("exec-in", f"run-as {PKG} sh -c 'cat > {PREFS}'", data=data)
+    temp = PREFS + ".fixture"
+    adb("exec-in", f"run-as {PKG} sh -c 'cat > {temp}'", data=data)
+    # Verify transfer completed, then publish the fixture atomically.
+    actual = adb("exec-out", "run-as", PKG, "cat", temp)
+    assert actual == data, "Incomplete synthetic preference fixture transfer"
+    shell("run-as", PKG, "mv", temp, PREFS)
     expect_preserved()
 
 def install(path, replace=False):
@@ -97,7 +103,6 @@ def main():
     assert "package:" + PKG not in shell("pm", "list", "packages", PKG).splitlines(), "Expected clean emulator"
     install(args.baseline)
     baseline_uid = package_state(29)
-    launch()
     seed()
     launch()
     expect_preserved()
