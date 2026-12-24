@@ -1,0 +1,44 @@
+name: Build isolated final validation APK
+on:
+  push:
+    branches: ['test/final-validation-20261224']
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' >/dev/null
+      - run: gradle -p android --no-daemon assembleDebug
+      - name: Verify isolated package, certificate and checksum
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          apk=out/LibreTV-2.0.39-finaltest-cdb5ef8.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$apk"
+          badging="$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk")"
+          printf '%s\n' "$badging"
+          grep -q "name='com.wangshaojie.libretv.finaltest'" <<< "$badging"
+          grep -q "versionName='2.0.39-final-test'" <<< "$badging"
+          grep -q "sdkVersion:'21'" <<< "$badging"
+          grep -q "application-label:'静观 TV 最终验证版'" <<< "$badging"
+          cd out && sha256sum "${apk##*/}" > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isolated-final-validation-apk
+          path: out/
+          if-no-files-found: error

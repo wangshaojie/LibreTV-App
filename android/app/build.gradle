@@ -24,6 +24,11 @@ android {
         }
     }
     buildTypes {
+        debug {
+            applicationIdSuffix '.finaltest'
+            versionNameSuffix '-final-test'
+            resValue 'string', 'app_name', '静观 TV 最终验证版'
+        }
         release {
             minifyEnabled false
             if (System.getenv('ANDROID_KEYSTORE_FILE')) signingConfig signingConfigs.release
