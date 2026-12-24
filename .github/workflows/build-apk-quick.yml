@@ -99,6 +99,22 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+      - name: Build old and new APKs with the same disposable debug key
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          git fetch --depth=1 origin tag android-v2.0.24
+          test "$(git rev-parse android-v2.0.24^{})" = "6ba1261a89e52f445f21a2535d2b95a0f7ec2a7e"
+          git worktree add --detach "$RUNNER_TEMP/baseline" android-v2.0.24
+          gradle -p "$RUNNER_TEMP/baseline/android" --no-daemon assembleDebug
+          gradle -p android --no-daemon assembleDebug
+          old="$RUNNER_TEMP/baseline/android/app/build/outputs/apk/debug/app-debug.apk"
+          new="android/app/build/outputs/apk/debug/app-debug.apk"
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          test -n "$signer"
+          old_cert=$("$signer" verify --print-certs "$old" | grep 'certificate SHA-256 digest:')
+          new_cert=$("$signer" verify --print-certs "$new" | grep 'certificate SHA-256 digest:')
+          test -n "$old_cert" && test "$old_cert" = "$new_cert"
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -112,7 +128,7 @@ jobs:
           profile: ${{ matrix.profile }}
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: python3 android/tools/receive_test_screenshots.py & receiver=$!; trap 'kill "$receiver" 2>/dev/null || true' EXIT; gradle -p android --no-daemon ${{ matrix.task }}; result=$?; python3 android/tools/check_test_screenshots.py; shots=$?; if [ $result -ne 0 ]; then exit $result; fi; exit $shots
+          script: python3 android/tools/check_overlay_upgrade.py "$RUNNER_TEMP/baseline/android/app/build/outputs/apk/debug/app-debug.apk" android/app/build/outputs/apk/debug/app-debug.apk && (python3 android/tools/receive_test_screenshots.py & receiver=$!; trap 'kill "$receiver" 2>/dev/null || true' EXIT; gradle -p android --no-daemon ${{ matrix.task }}; result=$?; python3 android/tools/check_test_screenshots.py; shots=$?; if [ $result -ne 0 ]; then exit $result; fi; exit $shots)
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -38,6 +38,14 @@ public class RouteSwitchRegressionTest {
             await(()->ready(a)&&!player(a).getPlayWhenReady()&&Math.abs(player(a).getCurrentPosition()-1800)<400,10000);
             inst.runOnMainSync(()->position[0]=player(a).getCurrentPosition());
             openSwitch(a);
+            if(Ui.tv(a)){
+                // Cancel through the remote; reopening must still work without touching the screen.
+                await(()->dialog(a)!=null&&dialog(a).getWindow().getDecorView().hasWindowFocus(),5000);
+                press(KeyEvent.KEYCODE_BACK);
+                await(()->dialog(a)==null&&a.hasWindowFocus(),5000);
+                inst.runOnMainSync(()->assertNotNull("Remote focus after Back",a.getCurrentFocus()));
+                openSwitch(a);
+            }
             inst.runOnMainSync(()->assertFalse("Disabled alternative not exposed",hasDialogText(a,"5. 禁用")));
             clickDialog(a,"2. B");
             await(()->hasDialogText(a,"直连线路 · 直连 · 第02集"),10000);
@@ -114,16 +122,48 @@ public class RouteSwitchRegressionTest {
         return (PlayerActivity)inst.startActivitySync(new Intent(target,PlayerActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).putExtra("items",data.toString()).putExtra("index",index));
     }
     private void openSwitch(PlayerActivity activity)throws Exception{
+        if(Ui.tv(activity))inst.setInTouchMode(false);
         inst.runOnMainSync(()->{
             try{
                 Method m=PlayerActivity.class.getDeclaredMethod("showPanel",boolean.class);m.setAccessible(true);m.invoke(activity,false);
-                Button button=(Button)field(activity,"lineButton");assertNotNull(button);assertEquals("切源",button.getText().toString());button.performClick();
+                Button button=(Button)field(activity,"lineButton");assertNotNull(button);assertEquals("切源",button.getText().toString());if(!Ui.tv(activity))button.performClick();
             }catch(Exception e){throw new AssertionError(e);}
         });
+        if(Ui.tv(activity)){
+            await(()->activity.hasWindowFocus()&&activity.getCurrentFocus()==field(activity,"seek"),5000);
+            press(KeyEvent.KEYCODE_DPAD_DOWN);
+            await(()->activity.getCurrentFocus()==field(activity,"playButton"),3000);
+            // Walk to the visible Switch button using the real horizontal focus order.
+            for(int n=0;n<10;n++){
+                boolean[] focused={false};
+                inst.runOnMainSync(()->focused[0]=activity.getCurrentFocus()==field(activity,"lineButton"));
+                if(focused[0])break;
+                press(KeyEvent.KEYCODE_DPAD_RIGHT);
+            }
+            inst.runOnMainSync(()->assertSame(field(activity,"lineButton"),activity.getCurrentFocus()));
+            press(KeyEvent.KEYCODE_DPAD_CENTER);
+        }
         await(()->hasDialogText(activity,"1. A（当前片源）")||hasDialogText(activity,"1. A"),5000);
     }
     private static boolean hasDialogText(PlayerActivity activity,String prefix){Dialog dialog=dialog(activity);return dialog!=null&&dialog.isShowing()&&dialog.getWindow()!=null&&find(dialog.getWindow().getDecorView(),prefix)!=null;}
-    private void clickDialog(PlayerActivity activity,String prefix){
+    private void clickDialog(PlayerActivity activity,String prefix)throws Exception{
+        if(Ui.tv(activity)){
+            await(()->dialog(activity)!=null&&dialog(activity).getWindow().getDecorView().hasWindowFocus(),5000);
+            // UiDialog initially focuses Close, so pressing Up traverses rows bottom-to-top.
+            for(int n=0;n<12;n++){
+                boolean[] reached={false};
+                inst.runOnMainSync(()->{
+                    Dialog d=dialog(activity);View text=find(d.getWindow().getDecorView(),prefix);
+                    assertNotNull("Missing dialog row "+prefix,text);
+                    View row=text;
+                    while(row!=null&&!row.isClickable())row=row.getParent() instanceof View?(View)row.getParent():null;
+                    reached[0]=row!=null&&row.hasFocus();
+                });
+                if(reached[0]){press(KeyEvent.KEYCODE_DPAD_CENTER);return;}
+                press(KeyEvent.KEYCODE_DPAD_UP);
+            }
+            fail("D-pad could not reach "+prefix);
+        }
         inst.runOnMainSync(()->{
             Dialog dialog=dialog(activity);assertNotNull(dialog);
             View text=find(dialog.getWindow().getDecorView(),prefix);assertNotNull("Missing dialog row "+prefix,text);
@@ -131,6 +171,10 @@ public class RouteSwitchRegressionTest {
             View row=text;while(row!=null&&!row.isClickable())row=row.getParent() instanceof View?(View)row.getParent():null;
             assertNotNull(row);assertTrue(row.performClick());
         });
+    }
+    private void press(int key){
+        inst.sendKeyDownUpSync(key);
+        inst.waitForIdleSync();
     }
     private static View find(View root,String prefix){
         if(root instanceof TextView&&((TextView)root).getText().toString().startsWith(prefix))return root;
