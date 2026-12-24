@@ -149,20 +149,31 @@ public class RouteSwitchRegressionTest {
     private void clickDialog(PlayerActivity activity,String prefix)throws Exception{
         if(Ui.tv(activity)){
             await(()->dialog(activity)!=null&&dialog(activity).getWindow().getDecorView().hasWindowFocus(),5000);
-            // UiDialog initially focuses Close, so pressing Up traverses rows bottom-to-top.
+            // Traverse from the actual focused item (Android may restore a
+            // previously focused row). Use real D-pad events in either direction.
+            List<String> trace=new ArrayList<>();
             for(int n=0;n<12;n++){
                 boolean[] reached={false};
+                int[] direction={KeyEvent.KEYCODE_DPAD_DOWN};
                 inst.runOnMainSync(()->{
                     Dialog d=dialog(activity);View text=find(d.getWindow().getDecorView(),prefix);
                     assertNotNull("Missing dialog row "+prefix,text);
                     View row=text;
                     while(row!=null&&!row.isClickable())row=row.getParent() instanceof View?(View)row.getParent():null;
-                    reached[0]=row!=null&&row.hasFocus();
+                    assertNotNull("Missing clickable row "+prefix,row);
+                    View focus=d.getCurrentFocus();
+                    reached[0]=row.hasFocus();
+                    if(focus!=null){
+                        int[] targetLocation=new int[2],focusLocation=new int[2];
+                        row.getLocationOnScreen(targetLocation);focus.getLocationOnScreen(focusLocation);
+                        direction[0]=focusLocation[1]>targetLocation[1]?KeyEvent.KEYCODE_DPAD_UP:KeyEvent.KEYCODE_DPAD_DOWN;
+                    }
+                    trace.add(describeFocus(focus)+" => "+describeFocus(row)+" key="+direction[0]);
                 });
                 if(reached[0]){press(KeyEvent.KEYCODE_DPAD_CENTER);return;}
-                press(KeyEvent.KEYCODE_DPAD_UP);
+                press(direction[0]);
             }
-            fail("D-pad could not reach "+prefix);
+            fail("D-pad could not reach "+prefix+": "+trace);
         }
         inst.runOnMainSync(()->{
             Dialog dialog=dialog(activity);assertNotNull(dialog);
@@ -171,6 +182,13 @@ public class RouteSwitchRegressionTest {
             View row=text;while(row!=null&&!row.isClickable())row=row.getParent() instanceof View?(View)row.getParent():null;
             assertNotNull(row);assertTrue(row.performClick());
         });
+    }
+    private static String describeFocus(View view){
+        if(view==null)return "none";
+        int[] location=new int[2];view.getLocationOnScreen(location);
+        String label=view instanceof TextView?((TextView)view).getText().toString():"";
+        if(view instanceof ViewGroup){ViewGroup group=(ViewGroup)view;for(int n=0;n<group.getChildCount();n++){View child=group.getChildAt(n);if(child instanceof TextView)label+=" "+((TextView)child).getText();}}
+        return view.getClass().getSimpleName()+"#"+view.getId()+"["+label+"]@"+location[1]+" focused="+view.hasFocus()+" up="+view.getNextFocusUpId()+" down="+view.getNextFocusDownId();
     }
     private void press(int key){
         inst.sendKeyDownUpSync(key);
