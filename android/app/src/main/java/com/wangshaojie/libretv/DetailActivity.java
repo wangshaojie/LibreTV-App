@@ -39,12 +39,18 @@ public final class DetailActivity extends Activity {
         // 顶栏：返回 + 回首页两个图标按钮，白块（浅色样式，不是深底样式）
         LinearLayout top=Ui.topBar(this,"影片详情",this::finish,this::goHome);
         root.addView(top);
-        body=Ui.column(this);Ui.padding(body,Ui.tv(this)?20:12);
+        body=Ui.column(this);Ui.padding(body,(Ui.tv(this)||Ui.tablet(this))?20:12);
         scroll=Ui.scroll(this,body);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));setContentView(root);renderHeader(item);
-        if(choices.size()>1)renderSources();
         LinearLayout epCard=Ui.panel(this);
-        state=Ui.label(this,"正在加载线路与剧集…",14,Ui.MUTED);epCard.addView(state);
-        episodeBox=Ui.column(this);epCard.addView(episodeBox);body.addView(epCard);load();
+        LinearLayout epHead=Ui.row(this);
+        TextView epTitle=Ui.label(this,"选集",Ui.tv(this)?19:(Ui.tablet(this)?17:15),Ui.TEXT);epTitle.setTypeface(null,android.graphics.Typeface.BOLD);
+        epHead.addView(epTitle);
+        state=Ui.label(this,"正在加载线路与剧集…",Ui.tv(this)?14:13,Ui.MUTED);state.setGravity(Gravity.END);state.setSingleLine(true);state.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams stateLp=new LinearLayout.LayoutParams(0,-2,1);stateLp.setMargins(Ui.dp(this,10),0,0,0);epHead.addView(state,stateLp);
+        epCard.addView(epHead);epCard.addView(Ui.gap(this,8));
+        episodeBox=Ui.column(this);epCard.addView(episodeBox);body.addView(epCard);body.addView(Ui.gap(this,14));
+        if(choices.size()>1)renderSources();
+        load();
     }
     /** 在候选片源里找出与给定条目同源的序号；找不到返回 -1。 */
     private int match(Catalog.Item target){for(int n=0;n<choices.size();n++){Catalog.Item c=choices.get(n);if(c.source.equals(target.source)&&c.vodId.equals(target.vodId))return n;}return -1;}
@@ -56,23 +62,40 @@ public final class DetailActivity extends Activity {
         ImageView poster=new ImageView(this);poster.setScaleType(ImageView.ScaleType.CENTER_CROP);art.addView(poster,new FrameLayout.LayoutParams(-1,-1));Images.load(this,film.poster,poster);
         // 评分徽章：白底方块 + 深琥珀字。浅色底上再用黑底压边会变成一块脏斑。
         if(!film.rating.isEmpty()){TextView badge=Ui.label(this,film.rating,12,Ui.RATING);badge.setTypeface(null,android.graphics.Typeface.BOLD);badge.setBackground(Ui.pill(this,Ui.CARD));badge.setPadding(Ui.dp(this,8),Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3));FrameLayout.LayoutParams bp=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.RIGHT);bp.setMargins(0,Ui.dp(this,5),Ui.dp(this,5),0);art.addView(badge,bp);}
-        header.addView(art,new LinearLayout.LayoutParams(Ui.dp(this,Ui.tv(this)?150:104),Ui.dp(this,Ui.tv(this)?220:156)));
+        int posterW=Ui.tv(this)?150:(Ui.tablet(this)?128:104),posterH=Ui.tv(this)?220:(Ui.tablet(this)?192:156);
+        header.addView(art,new LinearLayout.LayoutParams(Ui.dp(this,posterW),Ui.dp(this,posterH)));
         LinearLayout words=Ui.column(this);
         // 封面与右侧介绍之间留一段空：贴在一起时介绍的第一行像是从海报里长出来的，看着挤
         LinearLayout.LayoutParams wordsLp=new LinearLayout.LayoutParams(0,-2,1);wordsLp.setMargins(Ui.dp(this,14),0,0,0);
         TextView title=Ui.heading(this,film.title);words.addView(title);words.addView(Ui.gap(this,8));
-        // 元信息做成标签，和桌面端详情弹窗一致
-        LinearLayout tags=Ui.row(this);tags.setGravity(Gravity.START);
-        if(!film.category.isEmpty())tags.addView(Ui.tagPair(this,"类型",film.category));
-        if(!film.year.isEmpty())tags.addView(Ui.tagPair(this,"年份",film.year));
-        if(tags.getChildCount()>0){words.addView(tags);words.addView(Ui.gap(this,10));}
+        // 元信息压成单行：琥珀粗体评分 + 灰色年份/类型，避免标签块把标题区撑高
+        LinearLayout metaRow=Ui.row(this);
+        if(!film.rating.isEmpty()){
+            TextView rating=Ui.label(this,film.rating+"分",Ui.tv(this)?15:14,Ui.RATING);rating.setTypeface(null,android.graphics.Typeface.BOLD);
+            metaRow.addView(rating);
+        }
+        StringBuilder extra=new StringBuilder();
+        if(!film.year.isEmpty())extra.append(film.year);
+        if(!film.category.isEmpty()){if(extra.length()>0)extra.append(" · ");extra.append(film.category);}
+        if(extra.length()>0){
+            TextView info=Ui.label(this,(metaRow.getChildCount()>0?"  ·  ":"")+extra,13,Ui.MUTED);
+            info.setSingleLine(true);info.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            if(metaRow.getChildCount()>0)metaRow.addView(info,new LinearLayout.LayoutParams(0,-2,1));else metaRow.addView(info);
+        }
+        if(metaRow.getChildCount()>0){words.addView(metaRow);words.addView(Ui.gap(this,6));}
         sourceLine=Ui.label(this,film.sourceName+" · "+film.remarks,13,Ui.ACCENT_DEEP);words.addView(sourceLine);words.addView(Ui.gap(this,14));
         LinearLayout actions=Ui.row(this);
         Button play=Ui.primary(this,"立即播放",()->{if(selected.isEmpty())Ui.toast(this,"剧集正在加载，请稍候");else play(0);});actions.addView(play);
         // 初始焦点落在「立即播放」上，不能落在顶栏的返回箭头上 ——
         // 电视上详情页一打开焦点就在第一个可聚焦控件（返回箭头），
         // 用户顺势按一次 OK 就会把详情页直接关掉，看起来就是「点开电影又弹回上一页」。
-        favorite=Ui.outline(this,store.favorite(item)?"已收藏":"加入收藏",()->{});favorite.setOnClickListener(v->{store.toggleFavorite(item);favorite.setText(store.favorite(item)?"已收藏":"加入收藏");Ui.toast(this,store.favorite(item)?"已加入收藏":"已取消收藏");});actions.addView(favorite);
+        favorite=Ui.outline(this,store.favorite(item)?"已收藏":"加入收藏",()->{});
+        // 次要按钮铺浅米底：白卡上的白底按钮等于没有边界，扁平体系里用纯色块区分
+        android.graphics.drawable.StateListDrawable favBg=new android.graphics.drawable.StateListDrawable();
+        favBg.addState(new int[]{android.R.attr.state_focused},Ui.shape(Ui.ACCENT_LIGHT,0));
+        favBg.addState(new int[]{},Ui.shape(Ui.CHIP,0));
+        favorite.setBackground(favBg);
+        favorite.setOnClickListener(v->{store.toggleFavorite(item);favorite.setText(store.favorite(item)?"已收藏":"加入收藏");Ui.toast(this,store.favorite(item)?"已加入收藏":"已取消收藏");});actions.addView(favorite);
         words.addView(actions);
         header.addView(words,wordsLp);
         card.addView(header);body.addView(card);body.addView(Ui.gap(this,14));
@@ -83,19 +106,30 @@ public final class DetailActivity extends Activity {
     /** 简介：默认最多 3 行，超出时出现「展开 / 收起」按钮。 */
     private void renderSummary(String summary){
         LinearLayout card=Ui.panel(this);
-        card.addView(Ui.label(this,"简介",13,Ui.FAINT));card.addView(Ui.gap(this,6));
+        TextView head=Ui.label(this,"简介",Ui.tv(this)?17:15,Ui.TEXT);head.setTypeface(null,android.graphics.Typeface.BOLD);
+        card.addView(head);card.addView(Ui.gap(this,6));
         TextView synopsis=Ui.label(this,android.text.Html.fromHtml(summary).toString().trim(),14,Ui.MUTED);synopsis.setMaxLines(3);synopsis.setLineSpacing(Ui.dp(this,4),1);
         // 宽度必须撑满：宽度不定的话 StaticLayout 量出来永远只有一行，展开按钮永远不出现
         card.addView(synopsis,new LinearLayout.LayoutParams(-1,-2));
         Button toggle=Ui.soft(this,"展开全文",()->{});toggle.setVisibility(View.GONE);card.addView(toggle);card.addView(Ui.gap(this,2));
-        // 只有真正溢出 3 行时才显示切换按钮，否则会出现一个点了没反应的「展开全文」
-        synopsis.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,orr,ob)->toggle.setVisibility(linesOf(synopsis)>3?View.VISIBLE:View.GONE));
-        synopsis.post(()->toggle.setVisibility(linesOf(synopsis)>3?View.VISIBLE:View.GONE));
+        // 只有真正溢出 3 行时才显示切换按钮，否则会出现一个点了没反应的「展开全文」。
+        // 用全局布局监听 + 显式宽度复量：仅靠 post 时首帧宽度常为 0，按钮永远不出现。
+        final Runnable refreshToggle=()->{
+            int width=synopsis.getWidth()-synopsis.getPaddingLeft()-synopsis.getPaddingRight();
+            if(width<=0)return;
+            CharSequence s=synopsis.getText();
+            if(s==null||s.length()==0){toggle.setVisibility(View.GONE);return;}
+            StaticLayout layout=new StaticLayout(s,synopsis.getPaint(),width,android.text.Layout.Alignment.ALIGN_NORMAL,1f,0f,false);
+            toggle.setVisibility(layout.getLineCount()>3?View.VISIBLE:View.GONE);
+            // 首次测量发生在布局过程中，通知父容器重新量一次高度，否则卡片会保持 3 行时的高度把按钮裁掉
+            card.requestLayout();
+        };
+        synopsis.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,orr,ob)->refreshToggle.run());
+        synopsis.getViewTreeObserver().addOnGlobalLayoutListener(()->refreshToggle.run());
+        synopsis.post(refreshToggle);
         toggle.setOnClickListener(v->{boolean expanded=synopsis.getMaxLines()!=3;synopsis.setMaxLines(expanded?3:Integer.MAX_VALUE);toggle.setText(expanded?"展开全文":"收起");});
         body.addView(card);body.addView(Ui.gap(this,14));
     }
-    /** 按当前宽度算出的实际行数（maxLines 只影响绘制，必须单独量一次才知道有没有溢出）。 */
-    private static int linesOf(TextView v){if(v.getWidth()<=0)return 0;CharSequence s=v.getText();if(s==null||s.length()==0)return 0;StaticLayout layout=new StaticLayout(s,v.getPaint(),v.getWidth()-v.getPaddingLeft()-v.getPaddingRight(),android.text.Layout.Alignment.ALIGN_NORMAL,1f,0f,false);return layout.getLineCount();}
     /** 详情页内直接列出全部片源，当前所在片源高亮，点选即切换。 */
     private void renderSources(){
         sourceBox=Ui.panel(this);sourceBox.addView(Ui.label(this,"片源 · "+choices.size()+" 个可用",13,Ui.MUTED));sourceBox.addView(Ui.gap(this,8));
@@ -115,11 +149,12 @@ public final class DetailActivity extends Activity {
         // 每次切源都开一个新请求，旧请求回来后必须作废 ——
         // 否则慢的旧源会把新源的线路和剧集覆盖掉，用户看到的就是「切了源但线路没变」。
         final int token=++generation;final Catalog.Item target=item;
-        episodeBox.removeAllViews();selected=new ArrayList<>();state.setText("正在加载线路与剧集…");state.setTextColor(Ui.MUTED);worker.execute(()->{try{
+        episodeBox.removeAllViews();selected=new ArrayList<>();state.setMaxLines(1);state.setSingleLine(true);state.setEllipsize(android.text.TextUtils.TruncateAt.END);state.setText("正在加载线路与剧集…");state.setTextColor(Ui.MUTED);worker.execute(()->{try{
         String json=Net.get(MainActivity.cmsUrl(target.source,"videolist","ids",target.vodId));LinkedHashMap<String,List<Catalog.Item>> routes=Catalog.episodes(json,target.source,target.sourceName);
-        runOnUiThread(()->{if(token!=generation||isFinishing()||isDestroyed())return;state.setText("选择线路与剧集");state.setTextColor(Ui.TEXT);String[] names=routes.keySet().toArray(new String[0]);
+        runOnUiThread(()->{if(token!=generation||isFinishing()||isDestroyed())return;state.setTextColor(Ui.TEXT);String[] names=routes.keySet().toArray(new String[0]);
             // 线路选择用胶囊行，不用系统 Spinner：系统下拉是默认蓝白样式，与品牌脱节，遥控器操作也不顺手
             if(names.length>0)selected=routes.get(names[0]);
+            state.setText("共 "+selected.size()+" 集");
             // 剧集容器要先建好：线路选择器里的按钮要往它里面重画剧集，
             // 如果传 episodeBox 过去，renderEpisodes 会把整个 episodeBox 清空，连线路选择器自己一起抹掉。
             final LinearLayout episodes=Ui.column(this);
@@ -127,7 +162,7 @@ public final class DetailActivity extends Activity {
             episodeBox.addView(episodes);
             renderEpisodes(episodes,60);
         });
-    }catch(Exception e){runOnUiThread(()->{if(token!=generation||isFinishing()||isDestroyed())return;state.setText("暂未获取到可播放线路："+e.getMessage());episodeBox.addView(Ui.outline(this,"重新加载",this::load));});}});}
+    }catch(Exception e){runOnUiThread(()->{if(token!=generation||isFinishing()||isDestroyed())return;state.setSingleLine(false);state.setEllipsize(null);state.setMaxLines(3);state.setText("暂未获取到可播放线路："+e.getMessage());episodeBox.addView(Ui.outline(this,"重新加载",this::load));});}});}
     /** 这条线路是不是网页分享页（播放时才会解析成 m3u8），用于在线路名后面标「网页」。 */
     private static boolean webpageRoute(List<Catalog.Item> episodes){return episodes!=null&&!episodes.isEmpty()&&episodes.get(0).webpage;}
     private void play(int at){for(Catalog.Item episode:selected){episode.source=item.source;episode.sourceName=item.sourceName;episode.poster=item.poster;if(episode.vodId.isEmpty())episode.vodId=item.vodId;if(episode.year.trim().isEmpty()||"null".equalsIgnoreCase(episode.year))episode.year=item.year;}Playback.open(this,selected,at);}
@@ -142,7 +177,7 @@ public final class DetailActivity extends Activity {
         // 顶部已有「立即播放」，这里只在有观看进度时给出续播入口，避免两个主按钮重复
         if(resumed)episodes.addView(Ui.primary(this,"继续观看 · "+(resumeAt+1),()->play(resumeIndex)));
         episodes.addView(Ui.gap(this,12));
-        int columns=Ui.tv(this)?8:4;LinearLayout row=null;int shown=Math.min(limit,selected.size());
+        int columns=Ui.tv(this)?8:(Ui.tablet(this)?6:4);LinearLayout row=null;int shown=Math.min(limit,selected.size());
         for(int n=0;n<shown;n++){if(n%columns==0){row=Ui.row(this);row.setGravity(Gravity.START);episodes.addView(row);}final int index=n;String name=selected.get(n).title;int split=name.indexOf(" · ");if(split>=0)name=name.substring(split+3);
             // 当前集始终高亮：没看过的新片就是第 1 集，看过则高亮到续播的那一集。
             // 之前只在「有观看进度」时才高亮，结果新片打开时一集都不选中，

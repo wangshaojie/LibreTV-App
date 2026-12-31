@@ -25,6 +25,8 @@ final class NavIcon extends Drawable {
         paint.setStrokeWidth(name.equals("search")?2.3f:1.7f);paint.setStrokeJoin(Paint.Join.ROUND);paint.setStrokeCap(Paint.Cap.ROUND);
         if(name.equals("home")){Path p=new Path();p.moveTo(3,11);p.lineTo(12,3);p.lineTo(21,11);p.moveTo(5,10);p.lineTo(5,21);p.lineTo(10,21);p.lineTo(10,15);p.lineTo(14,15);p.lineTo(14,21);p.lineTo(19,21);p.lineTo(19,10);canvas.drawPath(p,paint);}
         else if(name.equals("back")){Path p=new Path();p.moveTo(15,19);p.lineTo(8,12);p.lineTo(15,5);canvas.drawPath(p,paint);}
+        // 右向折线：列表行尾、「更多」链接的展开提示
+        else if(name.equals("chevron")){Path p=new Path();p.moveTo(9,6);p.lineTo(15,12);p.lineTo(9,18);canvas.drawPath(p,paint);}
         else if(name.equals("search")){canvas.drawCircle(10.5f,10.5f,6.2f,paint);canvas.drawLine(15,15,20.5f,20.5f,paint);}
         else if(name.equals("close")){canvas.drawLine(6,6,18,18,paint);canvas.drawLine(18,6,6,18,paint);}
         else if(name.equals("vod")){canvas.drawCircle(10,10,6,paint);canvas.drawLine(15,15,21,21,paint);}

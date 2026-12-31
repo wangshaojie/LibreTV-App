@@ -7,9 +7,15 @@ import org.json.*;
 
 @androidx.media3.common.util.UnstableApi
 final class Playback {
-    static void open(Context context,List<Catalog.Item> items,int index){
-        try{String file=storePlaylist(context,items);context.startActivity(new Intent(context,PlayerActivity.class).putExtra("playlistFile",file).putExtra("index",index));}
-        catch(Exception e){Ui.message(context,"无法打开播放器："+e.getMessage());}
+    static void open(Context context,List<Catalog.Item> items,int index){open(context,items,index,false);}
+    /** expandSeries=true：先用这一集立即开播，播放页后台再补全整部剧的剧集列表。 */
+    static void open(Context context,List<Catalog.Item> items,int index,boolean expandSeries){
+        try{
+            String file=storePlaylist(context,items);
+            Intent intent=new Intent(context,PlayerActivity.class).putExtra("playlistFile",file).putExtra("index",index);
+            if(expandSeries)intent.putExtra("expandSeries",true);
+            context.startActivity(intent);
+        }catch(Exception e){Ui.message(context,"无法打开播放器："+e.getMessage());}
     }
     static String storePlaylist(Context context,List<Catalog.Item> items)throws Exception{
         JSONArray json=new JSONArray();for(Catalog.Item item:items){JSONObject compact=item.json();compact.remove("summary");json.put(compact);}

@@ -43,6 +43,16 @@ final class Ui {
      */
     static boolean tv(Context c){return ((UiModeManager)c.getSystemService(Context.UI_MODE_SERVICE)).getCurrentModeType()==Configuration.UI_MODE_TYPE_TELEVISION;}
     /**
+     * 判断是不是平板。
+     *
+     * 只在非电视设备上按最小宽度 600dp（Android 平板分界）判断：
+     * 平板用左侧窄导航栏和大屏列数，但触摸、焦点能力仍按触屏设备走，
+     * 所以不能把它并入 tv()（那个分支会开 focusableInTouchMode，导致第一次点击被吞）。
+     */
+    static boolean tablet(Context c){return !tv(c)&&c.getResources().getConfiguration().smallestScreenWidthDp>=600;}
+    /** 宽屏形态：电视或平板 —— 决定列数、字号与栏宽。 */
+    static boolean wide(Context c){return tv(c)||tablet(c);}
+    /**
      * 扁平底色块：纯色 + 直角，不描边。
      *
      * stroke 参数保留只是为了不改所有调用点 —— 扁平化之后一律不画描边。
@@ -264,8 +274,65 @@ final class Ui {
     static Button outline(Context c,String value,Runnable action){Button b=button(c,value,action);b.setBackground(focus());return b;}
     /** 弱强调按钮：淡青底 + 青绿字，用于「更多」「加载更多」这类轻动作 */
     static Button soft(Context c,String value,Runnable action){Button b=button(c,value,action);b.setTextSize(14);StateListDrawable s=new StateListDrawable();s.addState(new int[]{android.R.attr.state_focused},shape(ACCENT,0));s.addState(new int[]{},shape(ACCENT_SOFT,0));b.setBackground(s);b.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_focused},{-android.R.attr.state_focused}},new int[]{ON_ACCENT,ACCENT_DEEP}));return b;}
-    /** 文字按钮：无底色，聚焦时才出现淡青底 —— 用于「更多」这类不该抢戏的次要动作 */
+    /** 文字按钮：无底色，聚焦时才出现淡青底 —— 用于「返回发现」「清空」这类次要动作 */
     static Button link(Context c,String value,Runnable action){Button b=button(c,value,action);b.setTextSize(14);b.setPadding(dp(c,12),0,dp(c,12),0);b.setMinHeight(dp(c,36));b.setBackground(linkState());b.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_focused},{-android.R.attr.state_focused}},new int[]{ON_ACCENT,ACCENT_DEEP}));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,dp(c,36));lp.setMargins(dp(c,3),dp(c,3),dp(c,3),dp(c,3));b.setLayoutParams(lp);return b;}
+    /** 「更多 ›」：区段标题行右侧的展开入口，行尾带右向折线，聚焦反白 */
+    static Button moreLink(Context c,String value,Runnable action){
+        Button b=button(c,value,action);b.setTextSize(14);b.setPadding(dp(c,10),0,dp(c,4),0);b.setMinHeight(dp(c,36));b.setBackground(linkState());
+        b.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_focused},{-android.R.attr.state_focused}},new int[]{ON_ACCENT,ACCENT_DEEP}));
+        NavIcon chevron=new NavIcon("chevron",dp(c,14),ACCENT_DEEP);chevron.setBounds(0,0,dp(c,14),dp(c,14));
+        b.setCompoundDrawables(null,null,chevron,null);b.setCompoundDrawablePadding(dp(c,2));
+        b.setOnFocusChangeListener((v,focused)->chevron.setColor(focused?ON_ACCENT:ACCENT_DEEP));
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,dp(c,36));lp.setMargins(dp(c,3),dp(c,3),dp(c,3),dp(c,3));b.setLayoutParams(lp);return b;
+    }
+    /** 分区标题：比页面主标题小一档，手机 18 / 平板 20 / 电视 22 */
+    static TextView sectionTitle(Context c,String value){
+        TextView t=label(c,value,tv(c)?22:(tablet(c)?20:18),TEXT);t.setTypeface(null,Typeface.BOLD);return t;
+    }
+    /**
+     * 下划线页签（电影 / 剧集）：等宽粗体标签 + 底部 3dp 青绿指示条。
+     *
+     * 激活只改文字色与指示条；焦点仍走淡青实心底，遥控器停在哪一项一眼可见。
+     * 返回的是整条容器（Button + 指示条），调用方拿它放进等宽行里。
+     */
+    static LinearLayout tabItem(Context c,String name,boolean active,Runnable action){
+        LinearLayout box=column(c);box.setGravity(Gravity.CENTER_HORIZONTAL);
+        Button b=button(c,name,action);b.setTextSize(tv(c)?18:16);b.setTypeface(null,active?Typeface.BOLD:Typeface.NORMAL);
+        StateListDrawable bg=new StateListDrawable();bg.addState(new int[]{android.R.attr.state_focused},shape(ACCENT_LIGHT,0));bg.addState(new int[]{},shape(0x00000000,0));
+        b.setBackground(bg);
+        b.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_focused},{-android.R.attr.state_focused}},new int[]{TEXT,active?ACCENT_DEEP:MUTED}));
+        b.setContentDescription(name);b.setPadding(dp(c,6),0,dp(c,6),0);
+        box.addView(b,new LinearLayout.LayoutParams(-1,dp(c,tv(c)?48:42)));
+        View bar=new View(c);bar.setBackgroundColor(active?ACCENT_DEEP:0x00000000);
+        LinearLayout.LayoutParams barLp=new LinearLayout.LayoutParams(-1,dp(c,3));barLp.setMargins(tv(c)?dp(c,40):dp(c,26),0,tv(c)?dp(c,40):dp(c,26),0);
+        box.addView(bar,barLp);
+        return box;
+    }
+    /**
+     * 列表行（我的 / 设置）：白底整行可聚焦，标题 + 可选副标题 + 右侧 chevron。
+     * 副标题 TextView 挂在 row 的 tag 上（没有副标题时为 null），方便「首页推荐栏目」这类行就地改写说明。
+     */
+    static LinearLayout menuRow(Context c,String title,String subtitle,Runnable action){
+        final LinearLayout row=row(c);row.setBackground(focus());row.setClickable(true);
+        row.setPadding(dp(c,16),dp(c,11),dp(c,12),dp(c,11));
+        LinearLayout words=column(c);
+        TextView head=label(c,title,16,TEXT);words.addView(head);
+        TextView sub=null;
+        if(subtitle!=null&&!subtitle.isEmpty()){
+            words.addView(gap(c,3));
+            sub=label(c,subtitle,12,MUTED);sub.setMaxLines(1);sub.setEllipsize(android.text.TextUtils.TruncateAt.END);words.addView(sub);
+        }
+        row.addView(words,new LinearLayout.LayoutParams(0,-2,1));
+        ImageView chevron=new ImageView(c);
+        NavIcon arrow=new NavIcon("chevron",dp(c,tv(c)?20:18),FAINT);arrow.setBounds(0,0,dp(c,tv(c)?20:18),dp(c,tv(c)?20:18));
+        chevron.setImageDrawable(arrow);
+        row.addView(chevron,new LinearLayout.LayoutParams(dp(c,24),dp(c,24)));
+        focusable(row,c);row.setContentDescription(title);
+        row.setOnClickListener(v->action.run());
+        row.setTag(sub);
+        if(sub!=null){final TextView subView=sub;row.setOnFocusChangeListener((v,focused)->subView.setTextColor(focused?TEXT:MUTED));}
+        return row;
+    }
     private static android.graphics.drawable.Drawable linkState(){StateListDrawable s=new StateListDrawable();s.addState(new int[]{android.R.attr.state_focused},shape(ACCENT,0));s.addState(new int[]{},shape(0x00000000,0));return s;}
     /**
      * 左侧导航项：常态透明底灰字，聚焦是深青实色块 + 白字白图标，激活是淡青底。
@@ -532,13 +599,15 @@ final class Ui {
             controller.setSystemBarsAppearance(mask,mask);
         }catch(Throwable ignored){}
     }
-    static View poster(Context c,Catalog.Item item,int width,Runnable click){
+    static View poster(Context c,Catalog.Item item,int width,Runnable click){return poster(c,item,width,null,click);}
+    /** 海报卡（可覆盖副标题：最近观看栏用来显示真实的「看到 mm:ss」进度）。 */
+    static View poster(Context c,Catalog.Item item,int width,String customSubtitle,Runnable click){
         LinearLayout card=column(c);card.setBackground(focus());card.setPadding(dp(c,3),dp(c,3),dp(c,3),dp(c,8));focusable(card,c);card.setClickable(true);card.setContentDescription(item.title);card.setOnClickListener(v->click.run());
         FrameLayout art=new FrameLayout(c);art.setBackground(shape(Color.rgb(238,235,228),0));TextView placeholder=label(c,"静观 TV",12,0x55A1A1AA);placeholder.setGravity(Gravity.CENTER);art.addView(placeholder,new FrameLayout.LayoutParams(-1,-1));ImageView image=new ImageView(c);image.setScaleType(ImageView.ScaleType.CENTER_CROP);art.addView(image,new FrameLayout.LayoutParams(-1,-1));
         TextView rating=label(c,item.rating.isEmpty()?item.year:item.rating,12,RATING);rating.setBackground(pill(c,0xF2FFFFFF));rating.setPadding(dp(c,8),dp(c,3),dp(c,8),dp(c,3));FrameLayout.LayoutParams badge=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.RIGHT);badge.setMargins(0,dp(c,5),dp(c,5),0);art.addView(rating,badge);if(rating.getText().length()==0)rating.setVisibility(View.GONE);
         if(!item.poster.isEmpty())Images.load(c,item.poster,image);
-        card.addView(art,new LinearLayout.LayoutParams(-1,dp(c,width*3/2)));TextView title=label(c,item.title,tv(c)?16:14,TEXT);title.setTypeface(null,Typeface.BOLD);title.setMaxLines(1);title.setEllipsize(android.text.TextUtils.TruncateAt.END);title.setPadding(dp(c,6),dp(c,8),dp(c,4),0);card.addView(title);
-        String subtitle=!item.remarks.isEmpty()?item.remarks:(!item.category.isEmpty()?item.category:item.sourceName);TextView sub=label(c,subtitle,12,MUTED);sub.setTextColor(cardText());sub.setMaxLines(1);sub.setEllipsize(android.text.TextUtils.TruncateAt.END);sub.setPadding(dp(c,6),dp(c,4),dp(c,4),0);card.addView(sub);
+        card.addView(art,new LinearLayout.LayoutParams(-1,dp(c,width*3/2)));TextView title=label(c,item.title,tv(c)?16:(tablet(c)?15:14),TEXT);title.setTypeface(null,Typeface.BOLD);title.setMaxLines(1);title.setEllipsize(android.text.TextUtils.TruncateAt.END);title.setPadding(dp(c,6),dp(c,8),dp(c,4),0);card.addView(title);
+        String subtitle=customSubtitle!=null&&!customSubtitle.isEmpty()?customSubtitle:(!item.remarks.isEmpty()?item.remarks:(!item.category.isEmpty()?item.category:item.sourceName));TextView sub=label(c,subtitle,12,MUTED);sub.setTextColor(cardText());sub.setMaxLines(1);sub.setEllipsize(android.text.TextUtils.TruncateAt.END);sub.setPadding(dp(c,6),dp(c,4),dp(c,4),0);card.addView(sub);
         // 卡片被选中（网格里的选中项）或拿到焦点时，整张卡片会换成实心淡青底 ——
         // 常态的灰字压在淡青底上偏糊，遥控器移动选中项时看不清自己停在哪一张。
         // 所以副标题的颜色交给 ColorStateList 按选中/聚焦状态自己切换，不再在这里手动改。

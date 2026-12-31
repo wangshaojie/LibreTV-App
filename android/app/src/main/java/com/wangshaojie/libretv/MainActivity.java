@@ -43,16 +43,23 @@ public final class MainActivity extends Activity {
         if(vodChanged||modeChanged){
             if(page.equals("home"))home();
             else if(page.startsWith("catalog:"))browse(catalogType,catalogTag);
+            else if(page.equals("vod")&&!vodChanged&&!vodSearchMode)restartDiscovery();
         }
         if(vodChanged&&page.equals("vod")){
             // Don't restart a search with half-typed input, or steal remote/keyboard focus.
             // Clear results from the old graph, leaving the input and explicit Search intact.
             generation++;
             synchronized(tasks){for(Future<?> task:tasks)task.cancel(true);tasks.clear();}
-            items.clear();shown.clear();grouped.clear();refresh();
-            if(emptyTitle!=null)emptyTitle.setText("片源已变化，请重新搜索");
-            if(emptyHint!=null)emptyHint.setText("输入片名或再次点击搜索");
-            status.setText("已启用 "+SourceGraph.enabled(sources,"vod").size()+" 个点播源 · 请重新搜索");
+            items.clear();shown.clear();grouped.clear();
+            if(vodSearchMode){
+                renderVodHeader();refresh();
+                if(emptyTitle!=null)emptyTitle.setText("片源已变化，请重新搜索");
+                if(emptyHint!=null)emptyHint.setText("输入片名或再次点击搜索");
+                status.setText("已启用 "+SourceGraph.enabled(sources,"vod").size()+" 个点播源 · 请重新搜索");
+            }else{
+                catalogOffset=0;catalogDone=false;catalogLoading=false;
+                refresh();updateVodEmpty();loadCatalog(false);resetVodStatus();
+            }
         }
         if(liveChanged&&page.equals("live"))live();
     }
@@ -102,6 +109,10 @@ public final class MainActivity extends Activity {
     private JSONObject channelHealth=new JSONObject();
     private boolean onlyAvailable;
     private String catalogType="movie",catalogTag="热门";
+    /** 点播页当前展示的是全源搜索结果（true）还是发现片单（false） */
+    private boolean vodSearchMode=false;
+    /** 点播页的顶部切换区（页签/标签片 或 搜索结果栏）与最近搜索条 */
+    private LinearLayout vodHeader,recentSearchBox;
     private int catalogOffset,restoreLiveIndex=-1;
     /** 片单自动续页：正在加载下一页 / 已经到底了（避免反复空转） */
     private boolean catalogLoading,catalogDone;
@@ -204,11 +215,13 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle b){
         super.onCreate(b);store=new Store(this);initSourceGraph();if(Ui.tv(this))setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
-        boolean tv=Ui.tv(this);LinearLayout root=new LinearLayout(this);root.setOrientation(tv?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);Ui.inset(this,root);
-        // 侧边栏：白卡片浮在暖白页面底上（扁平化后无描边无投影，靠底色差异分层）
-        LinearLayout navWrap=tv?Ui.column(this):Ui.row(this);
-        LinearLayout nav=tv?Ui.column(this):Ui.row(this);
-        nav.setBackground(Ui.shape(Ui.SURFACE,Ui.LINE,20));Ui.padding(nav,tv?16:6);
+        boolean tv=Ui.tv(this),tablet=Ui.tablet(this),rail=tv||tablet;
+        LinearLayout root=new LinearLayout(this);root.setOrientation(rail?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);Ui.inset(this,root);
+        // 导航：电视 / 平板在左侧（电视 178dp 侧栏、平板 96dp 窄栏），手机在底部
+        LinearLayout navWrap=rail?Ui.column(this):Ui.row(this);
+        LinearLayout nav=rail?Ui.column(this):Ui.row(this);
+        nav.setBackground(Ui.shape(Ui.SURFACE,Ui.LINE,20));Ui.padding(nav,tv?16:(tablet?8:4));
+        if(!rail){navWrap.setBackground(Ui.shape(Ui.SURFACE,Ui.LINE,20));nav.setBackground(null);}
         if(tv){
             LinearLayout brand=Ui.row(this);
             TextView mark=Ui.label(this,"静",19,Ui.ON_ACCENT);mark.setGravity(Gravity.CENTER);mark.setBackground(Ui.circle(Ui.ACCENT));
@@ -216,24 +229,41 @@ public final class MainActivity extends Activity {
             TextView word=Ui.label(this,"静观 TV",17,Ui.TEXT);word.setTypeface(null,android.graphics.Typeface.BOLD);word.setPadding(Ui.dp(this,10),0,0,0);
             brand.addView(word);
             nav.addView(brand);nav.addView(Ui.gap(this,6));nav.addView(Ui.label(this,"发现你的下一部好片",11,Ui.MUTED));nav.addView(Ui.gap(this,22));
+        }else if(tablet){
+            LinearLayout brand=Ui.column(this);brand.setGravity(Gravity.CENTER_HORIZONTAL);brand.setPadding(0,Ui.dp(this,10),0,Ui.dp(this,14));
+            TextView mark=Ui.label(this,"静",19,Ui.ON_ACCENT);mark.setGravity(Gravity.CENTER);mark.setBackground(Ui.circle(Ui.ACCENT));
+            brand.addView(mark,new LinearLayout.LayoutParams(Ui.dp(this,36),Ui.dp(this,36)));
+            TextView word=Ui.label(this,"静观 TV",13,Ui.TEXT);word.setTypeface(null,android.graphics.Typeface.BOLD);word.setGravity(Gravity.CENTER);
+            brand.addView(word,new LinearLayout.LayoutParams(-1,-2));
+            nav.addView(brand,new LinearLayout.LayoutParams(-1,-2));
         }
         String[] names={"首页","点播","直播","我的"};String[] keys={"home","vod","live","my"};Runnable[] actions={this::home,this::vod,this::live,this::mine};
-        for(int n=0;n<names.length;n++){Button button=Ui.navigation(this,names[n],keys[n],actions[n]);navigation.put(keys[n],button);if(tv){LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,Ui.dp(this,52));lp.setMargins(0,0,0,Ui.dp(this,10));nav.addView(button,lp);}else nav.addView(button,new LinearLayout.LayoutParams(0,Ui.dp(this,62),1));}
+        for(int n=0;n<names.length;n++){
+            Button button=Ui.navigation(this,names[n],keys[n],actions[n]);navigation.put(keys[n],button);
+            if(tv){LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,Ui.dp(this,52));lp.setMargins(0,0,0,Ui.dp(this,10));nav.addView(button,lp);}
+            else if(tablet){LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,Ui.dp(this,68));lp.setMargins(0,0,0,Ui.dp(this,8));nav.addView(button,lp);}
+            else nav.addView(button,new LinearLayout.LayoutParams(0,Ui.dp(this,62),1));
+        }
         if(tv){nav.addView(new View(this),new LinearLayout.LayoutParams(1,0,1));nav.addView(Ui.label(this,"静观 TV · "+BuildConfig.VERSION_NAME,11,Ui.FAINT));}
-        if(tv){LinearLayout.LayoutParams wrapLp=new LinearLayout.LayoutParams(Ui.dp(this,178),-1);wrapLp.setMargins(Ui.dp(this,16),Ui.dp(this,16),0,Ui.dp(this,16));navWrap.addView(nav,new LinearLayout.LayoutParams(-1,-1));root.addView(navWrap,wrapLp);}
-        else navWrap.addView(nav,new LinearLayout.LayoutParams(-1,-1));
-        LinearLayout main=Ui.column(this);main.setPadding(Ui.dp(this,tv?28:16),Ui.dp(this,tv?16:6),Ui.dp(this,tv?28:16),0);LinearLayout header=Ui.row(this);
+        navWrap.addView(nav,new LinearLayout.LayoutParams(-1,-1));
+        if(rail){
+            LinearLayout.LayoutParams wrapLp;
+            if(tv){wrapLp=new LinearLayout.LayoutParams(Ui.dp(this,178),-1);wrapLp.setMargins(Ui.dp(this,16),Ui.dp(this,16),0,Ui.dp(this,16));}
+            else wrapLp=new LinearLayout.LayoutParams(Ui.dp(this,96),-1);
+            root.addView(navWrap,wrapLp);
+        }
+        LinearLayout main=Ui.column(this);main.setPadding(Ui.dp(this,tv?28:(tablet?24:16)),Ui.dp(this,tv?16:(tablet?16:10)),Ui.dp(this,tv?28:(tablet?24:16)),0);LinearLayout header=Ui.row(this);
         headerView=header;
         // 二级页面在顶栏左侧给出返回入口：电视遥控器之外的路径也要能回上一级
         backButton=Ui.icon(this,"back","返回上一页",this::goBack);backButton.setVisibility(View.GONE);header.addView(backButton);
         pageTitle=Ui.heading(this,"");pageTitle.setGravity(Gravity.CENTER_VERTICAL);header.addView(pageTitle,new LinearLayout.LayoutParams(0,Ui.dp(this,52),1));main.addView(header);
         content=Ui.column(this);main.addView(content,new LinearLayout.LayoutParams(-1,0,1));status=Ui.label(this,"",12,Ui.MUTED);status.setMaxLines(2);status.setPadding(0,Ui.dp(this,6),0,Ui.dp(this,8));main.addView(status);
-        root.addView(main,tv?new LinearLayout.LayoutParams(0,-1,1):new LinearLayout.LayoutParams(-1,0,1));
+        root.addView(main,rail?new LinearLayout.LayoutParams(0,-1,1):new LinearLayout.LayoutParams(-1,0,1));
         // 搜索框上的手机输入二维码跟着焦点走：整棵树的焦点一变就重新判断一次。
         // 监听挂在 content 上（它整个进程只建这一份，reset() 只清子视图），不会重复注册。
         content.post(()->content.getViewTreeObserver().addOnGlobalFocusChangeListener((old,now)->syncSearchTip()));
-        // 手机端导航在底部，电视端在左侧
-        if(!tv)root.addView(navWrap,new LinearLayout.LayoutParams(-1,Ui.dp(this,72)));setContentView(root);channelHealth=store.object("channel-health");restorePage(b);
+        // 手机端导航在底部，电视 / 平板在左侧
+        if(!rail)root.addView(navWrap,new LinearLayout.LayoutParams(-1,Ui.dp(this,72)));setContentView(root);channelHealth=store.object("channel-health");restorePage(b);
         if(!tv){root.setFocusableInTouchMode(true);root.requestFocus();}
         syncOfficialSources(false);
         // 在线订阅：用户自己填的 JSON 清单地址，按设定周期在前台拉取
@@ -336,7 +366,8 @@ public final class MainActivity extends Activity {
     }
     /** 当前页面挂在哪个一级导航下：二级页面（源管理、订阅、收藏、记录）都算「我的」 */
     private String navKey(){
-        if(page==null||page.isEmpty()||page.startsWith("catalog"))return "home";
+        if(page==null||page.isEmpty())return "home";
+        if(page.startsWith("catalog"))return "vod";
         if(page.equals("home")||page.equals("vod")||page.equals("live")||page.equals("my"))return page;
         return "my";
     }
@@ -452,52 +483,84 @@ public final class MainActivity extends Activity {
     // ================= 页面 =================
 
     /**
-     * 「今日精选」卡的底色：常态白卡，聚焦淡青。
-     *
-     * 复用 Ui.focus() 的思路，但保留原来的白底（SURFACE），只在聚焦时整片提亮。
+     * 「今日精选」卡的底色：常态白卡，聚焦时整卡换成青绿实心（配白字）。
+     * 手机只点按钮，卡片本身不可聚焦。
      */
     private static android.graphics.drawable.Drawable heroState(){
         android.graphics.drawable.StateListDrawable s=new android.graphics.drawable.StateListDrawable();
-        s.addState(new int[]{android.R.attr.state_focused},Ui.shape(Ui.ACCENT_LIGHT,0,18));
+        s.addState(new int[]{android.R.attr.state_focused},Ui.shape(Ui.ACCENT,0,18));
         s.addState(new int[]{},Ui.shape(Ui.SURFACE,Ui.LINE,18));
         return s;
     }
+    /** 评分/年份/类型拼成一行元信息（空项自动跳过） */
+    private static String metaLine(Catalog.Item item){
+        StringBuilder out=new StringBuilder();
+        if(!item.rating.isEmpty())out.append(item.rating).append("分");
+        if(!item.year.isEmpty()){if(out.length()>0)out.append(" · ");out.append(item.year);}
+        if(!item.category.isEmpty()){if(out.length()>0)out.append(" · ");out.append(item.category);}
+        return out.toString();
+    }
+    /** 毫秒进度转成「12:34 / 1:02:03」 */
+    private static String clock(long ms){
+        long total=Math.max(0,ms/1000),h=total/3600,m=(total%3600)/60,s=total%60;
+        return h>0?String.format(Locale.ROOT,"%d:%02d:%02d",h,m,s):String.format(Locale.ROOT,"%02d:%02d",m,s);
+    }
+    /** 手机首页顶栏：品牌标 + 可点击搜索条（点击进入点播页并聚焦输入框） */
+    private View homeTopBar(){
+        LinearLayout row=Ui.row(this);row.setPadding(Ui.dp(this,2),Ui.dp(this,2),Ui.dp(this,2),Ui.dp(this,2));
+        TextView mark=Ui.label(this,"静",15,Ui.ON_ACCENT);mark.setGravity(Gravity.CENTER);mark.setBackground(Ui.circle(Ui.ACCENT));
+        row.addView(mark,new LinearLayout.LayoutParams(Ui.dp(this,30),Ui.dp(this,30)));
+        TextView word=Ui.label(this,"静观 TV",18,Ui.TEXT);word.setTypeface(null,android.graphics.Typeface.BOLD);word.setPadding(Ui.dp(this,8),0,0,0);row.addView(word);
+        LinearLayout bar=Ui.row(this);bar.setBackground(Ui.shape(Ui.SURFACE,0));bar.setPadding(Ui.dp(this,12),0,Ui.dp(this,12),0);bar.setClickable(true);
+        NavIcon glass=new NavIcon("search",Ui.dp(this,18),Ui.MUTED);glass.setBounds(0,0,Ui.dp(this,18),Ui.dp(this,18));
+        ImageView icon=new ImageView(this);icon.setImageDrawable(glass);bar.addView(icon,new LinearLayout.LayoutParams(Ui.dp(this,18),Ui.dp(this,18)));
+        TextView hint=Ui.label(this,"搜索电影、剧集",13,Ui.MUTED);hint.setPadding(Ui.dp(this,8),0,0,0);bar.addView(hint);
+        bar.setContentDescription("搜索电影、剧集");
+        bar.setOnClickListener(v->openSearch());
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,40),1);lp.setMargins(Ui.dp(this,12),0,0,0);row.addView(bar,lp);
+        return row;
+    }
+    private void openSearch(){
+        if(!"vod".equals(page)){Snapshot s=snapshots.get("vod");if(s!=null)s.term="";vod();}
+        if(query!=null)query.post(()->{if(!isFinishing()&&!isDestroyed()&&query!=null)query.requestFocus();});
+    }
     private void home(){
-        reset("home");searchBox("搜索电影、剧集",()->{String term=query.getText().toString().trim();if(!term.isEmpty())namedSearch(term);});
+        reset("home");
+        boolean tv=Ui.tv(this),tablet=Ui.tablet(this);
+        if(tv||tablet){searchBox("搜索电影、剧集",()->{String term=query.getText().toString().trim();if(!term.isEmpty())namedSearch(term);});}
+        else {content.addView(homeTopBar());content.addView(Ui.gap(this,4));}
         LinearLayout body=Ui.column(this);mainScroll=Ui.scroll(this,body);content.addView(mainScroll,new LinearLayout.LayoutParams(-1,0,1));
-        // 今日精选：白卡，左文右图。浅色主题下不再用深色渐变大图 —— 暖白底上压深图会又脏又重
+        // 今日精选：白卡，左文右图。数据里只有 2:3 竖版海报，右侧用竖版海报（不做 16:9 裁切背景）
         FrameLayout hero=new FrameLayout(this);hero.setBackground(Ui.shape(Ui.SURFACE,Ui.LINE,18));
-        LinearLayout words=Ui.row(this);Ui.padding(words,16);
+        LinearLayout words=Ui.row(this);Ui.padding(words,tablet?16:14);
         LinearLayout copy=Ui.column(this);
-        TextView kicker=Ui.label(this,"今日精选",11,Ui.ACCENT);copy.addView(kicker);copy.addView(Ui.gap(this,4));
-        TextView featured=Ui.heading(this,"发现下一部好故事");featured.setMaxLines(1);featured.setEllipsize(android.text.TextUtils.TruncateAt.END);copy.addView(featured);
-        TextView hint=Ui.label(this,"从你的片源里挑一部今晚的",13,Ui.MUTED);copy.addView(Ui.gap(this,4));copy.addView(hint);
+        TextView kicker=Ui.label(this,"今日精选",tv?13:12,Ui.ACCENT);kicker.setTypeface(null,android.graphics.Typeface.BOLD);copy.addView(kicker);copy.addView(Ui.gap(this,6));
+        TextView featured=Ui.label(this,"发现下一部好故事",tv?30:(tablet?25:21),Ui.TEXT);featured.setTypeface(null,android.graphics.Typeface.BOLD);featured.setMaxLines(1);featured.setEllipsize(android.text.TextUtils.TruncateAt.END);copy.addView(featured);
+        TextView heroMeta=Ui.label(this,"从你的片源里挑一部今晚的",tv?15:13,Ui.MUTED);copy.addView(Ui.gap(this,6));copy.addView(heroMeta);
+        copy.addView(Ui.gap(this,tv?16:12));
+        Button action=Ui.primary(this,"电影片单",()->browse("movie","热门"));copy.addView(action);
         words.addView(copy,new LinearLayout.LayoutParams(0,-2,1));
-        Button action=Ui.primary(this,"电影片单",()->browse("movie","热门"));words.addView(action);
-        // 整张「今日精选」卡是一个焦点体。
-        // 原来只有右下角那个按钮能吃焦点，而它的常态是青绿实心、聚焦是深青实心 ——
-        // 两档颜色挨得太近，遥控器停在上面几乎看不出被选中。
-        // 现在让卡片自己参与焦点：聚焦时整片白卡变青绿，按确认沿用按钮的动作；
-        // 按钮交出焦点（仍可点、仍可被 performClick），避免一个区域出现两个焦点目标。
+        // 电视端整张「今日精选」卡是一个焦点体：聚焦时整片换青绿实心底，按确认沿用按钮动作
         action.setFocusable(false);action.setFocusableInTouchMode(false);
         Ui.focusable(hero,this);hero.setContentDescription("今日精选");
         hero.setBackground(heroState());
-        // 手机端不动：那里本来就用手指点按钮，整卡可点只会带来误触
-        if(Ui.tv(this)){
+        if(tv){
             hero.setClickable(true);
             hero.setOnClickListener(v->action.performClick());
         }
-        // 聚焦底是实心青绿，原来的青/灰文字压上去基本看不见，跟着换成白色系
         hero.setOnFocusChangeListener((v,focused)->{
             kicker.setTextColor(focused?0xE8FFFFFF:Ui.ACCENT);
             featured.setTextColor(focused?Ui.ON_ACCENT:Ui.TEXT);
-            hint.setTextColor(focused?0xD8FFFFFF:Ui.MUTED);
+            heroMeta.setTextColor(focused?0xD8FFFFFF:Ui.MUTED);
         });
         hero.addView(words,new FrameLayout.LayoutParams(-1,-1));
+        int coverW=tv?128:(tablet?112:100);
         ImageView cover=new ImageView(this);cover.setScaleType(ImageView.ScaleType.CENTER_CROP);Ui.clipRound(cover,0);
-        FrameLayout.LayoutParams coverLp=new FrameLayout.LayoutParams(Ui.dp(this,150),-1,Gravity.END|Gravity.CENTER_VERTICAL);coverLp.setMargins(0,Ui.dp(this,12),Ui.dp(this,12),Ui.dp(this,12));hero.addView(cover,coverLp);
-        body.addView(hero,new LinearLayout.LayoutParams(-1,Ui.dp(this,Ui.tv(this)?108:96)));body.addView(Ui.gap(this,8));
-        List<Catalog.Item> history=store.items("history");if(!history.isEmpty()){LinearLayout recent=section(body,"最近观看",()->saved("history"));posterRow(recent,"recent",history.subList(0,Math.min(8,history.size())));}
+        FrameLayout.LayoutParams coverLp=new FrameLayout.LayoutParams(Ui.dp(this,coverW),-1,Gravity.END|Gravity.CENTER_VERTICAL);
+        int coverMargin=tv?12:10;coverLp.setMargins(0,Ui.dp(this,coverMargin),Ui.dp(this,coverMargin),Ui.dp(this,coverMargin));hero.addView(cover,coverLp);
+        body.addView(hero,new LinearLayout.LayoutParams(-1,Ui.dp(this,tv?200:(tablet?184:176))));body.addView(Ui.gap(this,14));
+        List<Catalog.Item> history=store.items("history");
+        if(!history.isEmpty()){LinearLayout recent=section(body,"最近观看",()->saved("history"));posterRow(recent,"recent",history.subList(0,Math.min(8,history.size())),true);}
         int token=generation;
         // 首页栏目来自 DoubanCategories：默认两栏「热门电影 / 热播剧集」，可在「我的 → 首页推荐栏目」增删改。
         // 「今日精选」大卡挂在第一个电影栏目上；没有电影栏目时保持默认文案与「电影片单」入口。
@@ -505,67 +568,166 @@ public final class MainActivity extends Activity {
         DoubanCategories.Cat heroCat=null;
         for(DoubanCategories.Cat cat:cats)if("movie".equals(cat.type)){heroCat=cat;break;}
         if(heroCat!=null&&!heroCat.tag.equals("热门")){final String heroTag=heroCat.tag;action.setOnClickListener(v->browse("movie",heroTag));}
-        for(DoubanCategories.Cat cat:cats)homeSection(body,cat,token,cat==heroCat?cover:null,cat==heroCat?featured:null,cat==heroCat?action:null);
+        for(DoubanCategories.Cat cat:cats)homeSection(body,cat,token,cat==heroCat?cover:null,cat==heroCat?featured:null,cat==heroCat?action:null,cat==heroCat?heroMeta:null);
         body.addView(Ui.gap(this,20));status.setText("热门推荐 · 点击海报查找片源");
     }
-    private LinearLayout section(LinearLayout parent,String name,Runnable more){parent.addView(Ui.gap(this,14));LinearLayout head=Ui.row(this);head.addView(Ui.heading(this,name),new LinearLayout.LayoutParams(0,-2,1));Button link=Ui.link(this,"更多",more);link.setContentDescription(name+" 更多");head.addView(link);parent.addView(head);LinearLayout box=Ui.column(this);sectionTitles.put(box,(TextView)head.getChildAt(0));parent.addView(box);return box;}
-    private void posterRow(LinearLayout box,String key,List<Catalog.Item> cards){box.removeAllViews();HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.setHorizontalScrollBarEnabled(false);scroll.setClipToPadding(false);scroll.setTag("h:"+key);LinearLayout row=Ui.row(this);row.setPadding(Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3),Ui.dp(this,8));int width=Ui.tv(this)?128:104;for(Catalog.Item item:cards){View card=Ui.poster(this,item,width,()->open(item));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Ui.dp(this,width),-2);lp.setMargins(0,0,Ui.dp(this,10),0);row.addView(card,lp);}scroll.addView(row);box.addView(scroll);
+    private LinearLayout section(LinearLayout parent,String name,Runnable more){parent.addView(Ui.gap(this,14));LinearLayout head=Ui.row(this);head.addView(Ui.sectionTitle(this,name),new LinearLayout.LayoutParams(0,-2,1));Button link=Ui.moreLink(this,"更多",more);link.setContentDescription(name+" 更多");head.addView(link);parent.addView(head);LinearLayout box=Ui.column(this);sectionTitles.put(box,(TextView)head.getChildAt(0));parent.addView(box);return box;}
+    private void posterRow(LinearLayout box,String key,List<Catalog.Item> cards){posterRow(box,key,cards,false);}
+    private void posterRow(LinearLayout box,String key,List<Catalog.Item> cards,boolean recent){box.removeAllViews();HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.setHorizontalScrollBarEnabled(false);scroll.setClipToPadding(false);scroll.setTag("h:"+key);LinearLayout row=Ui.row(this);row.setPadding(Ui.dp(this,3),Ui.dp(this,6),Ui.dp(this,3),Ui.dp(this,6));int width=Ui.tv(this)?128:(Ui.tablet(this)?124:104);for(Catalog.Item item:cards){String sub=null;if(recent){long position=store.position(item.url);if(position>0)sub="看到 "+clock(position);}View card=Ui.poster(this,item,width,sub,()->open(item));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Ui.dp(this,width),-2);lp.setMargins(0,0,Ui.dp(this,10),0);row.addView(card,lp);}scroll.addView(row);box.addView(scroll);
         // 卡片刚画出来：如果上次离开这页时焦点就在某一张上，这时候才能把它找回来
         applyPendingFocus();}
-    private void homeSection(LinearLayout body,DoubanCategories.Cat cat,int token,ImageView hero,TextView title,Button action){final String name=cat.name,type=cat.type,tag=cat.tag,key="cat:"+cat.id;LinearLayout box=section(body,name,()->browse(type,tag));List<Catalog.Item> cached=Discover.cached(store,type,tag);if(!cached.isEmpty())posterRow(box,key,cached.subList(0,Math.min(12,cached.size())));else{LinearLayout skeleton=Ui.row(this);for(int n=0;n<3;n++){View placeholder=new View(this);placeholder.setBackground(Ui.shape(Ui.CHIP,0));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,160),1);lp.setMargins(Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3),0);skeleton.addView(placeholder,lp);}box.addView(skeleton);}
-        tasks.add(workers.submit(()->{try{List<Catalog.Item> loaded=Discover.load(store,type,tag,0);runOnUiThread(()->{if(!current(token))return;List<Catalog.Item> cards=Discover.eligible(store,loaded);posterRow(box,key,cards.subList(0,Math.min(12,cards.size())));TextView titleView=sectionTitles.get(box);if(titleView!=null)titleView.setText(!cards.isEmpty()&&!cards.get(0).source.isEmpty()?(type.equals("tv")?"剧集 · 最近更新":"电影 · 最近更新"):name);if(hero!=null&&!cards.isEmpty()){Catalog.Item first=cards.get(0);Images.load(this,first.poster,hero);title.setText(first.title);action.setText("找片源");action.setOnClickListener(v->open(first));}});}catch(Exception e){runOnUiThread(()->{if(!current(token))return;List<Catalog.Item> usable=Discover.eligible(store,cached);if(!usable.isEmpty()){posterRow(box,key,usable.subList(0,Math.min(12,usable.size())));return;}box.removeAllViews();box.addView(Ui.label(this,"片单暂未加载成功，仍可直接搜索影片",14,Ui.MUTED));box.addView(Ui.soft(this,"重新加载",this::home));});}}));
+    private void homeSection(LinearLayout body,DoubanCategories.Cat cat,int token,ImageView hero,TextView title,Button action,TextView meta){final String name=cat.name,type=cat.type,tag=cat.tag,key="cat:"+cat.id;LinearLayout box=section(body,name,()->browse(type,tag));List<Catalog.Item> cached=Discover.cached(store,type,tag);if(!cached.isEmpty()){posterRow(box,key,cached.subList(0,Math.min(12,cached.size())));if(hero!=null){Catalog.Item first=cached.get(0);Images.load(this,first.poster,hero);title.setText(first.title);if(meta!=null)meta.setText(metaLine(first));action.setText("找片源");action.setOnClickListener(v->open(first));}}else{LinearLayout skeleton=Ui.row(this);for(int n=0;n<3;n++){View placeholder=new View(this);placeholder.setBackground(Ui.shape(Ui.CHIP,0));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,160),1);lp.setMargins(Ui.dp(this,3),Ui.dp(this,8),Ui.dp(this,3),0);skeleton.addView(placeholder,lp);}box.addView(skeleton);}
+        tasks.add(workers.submit(()->{try{List<Catalog.Item> loaded=Discover.load(store,type,tag,0);runOnUiThread(()->{if(!current(token))return;List<Catalog.Item> cards=Discover.eligible(store,loaded);posterRow(box,key,cards.subList(0,Math.min(12,cards.size())));TextView titleView=sectionTitles.get(box);if(titleView!=null)titleView.setText(!cards.isEmpty()&&!cards.get(0).source.isEmpty()?(type.equals("tv")?"剧集 · 最近更新":"电影 · 最近更新"):name);if(hero!=null&&!cards.isEmpty()){Catalog.Item first=cards.get(0);Images.load(this,first.poster,hero);title.setText(first.title);if(meta!=null)meta.setText(metaLine(first));action.setText("找片源");action.setOnClickListener(v->open(first));}});}catch(Exception e){runOnUiThread(()->{if(!current(token))return;List<Catalog.Item> usable=Discover.eligible(store,cached);if(!usable.isEmpty()){posterRow(box,key,usable.subList(0,Math.min(12,usable.size())));return;}box.removeAllViews();box.addView(Ui.label(this,"片单暂未加载成功，仍可直接搜索影片",14,Ui.MUTED));box.addView(Ui.soft(this,"重新加载",this::home));});}}));
     }
+    /** 进入「点播」页并切到指定类型/标签（首页「更多」、精选卡、旧 catalog 路由都走这里） */
     private void browse(String type,String tag){
-        pushBack();reset("catalog:"+type);catalogType=type;catalogTag=tag;catalogOffset=0;content.addView(Ui.heading(this,type.equals("movie")?"发现电影":"发现剧集"));LinearLayout tabs=Ui.row(this);
-        // 固定档位打头；自定义栏目带来的标签（如「冷门佳片」「日本动画」）追加在末尾，保证当前选中项有高亮
-        String[] preset=type.equals("movie")?new String[]{"热门","最新","经典","豆瓣高分","华语","欧美","动画"}:new String[]{"热门","国产剧","美剧","韩剧","日剧","综艺","纪录片"};
-        List<String> tags=new ArrayList<>(Arrays.asList(preset));if(!tag.isEmpty()&&!tags.contains(tag))tags.add(tag);
-        for(String value:tags){Button b=Ui.chipOutline(this,value,tag.equals(value),()->browse(type,value));tabs.addView(b);}
-        HorizontalScrollView categories=new HorizontalScrollView(this);categories.setHorizontalScrollBarEnabled(false);categories.setTag("h:catalog");categories.addView(tabs);content.addView(categories);createGrid();catalogDone=false;catalogLoading=false;loadCatalog(false);}
+        catalogType=type;catalogTag=tag;
+        Snapshot s=snapshots.get("vod");if(s!=null)s.term="";
+        if("vod".equals(page)){restartDiscovery();return;}
+        vodSearchMode=false;vod();
+    }
+    private boolean isCatalogPage(){return "vod".equals(page)&&!vodSearchMode;}
+    private List<String> tagsFor(String type){
+        List<String> tags=new ArrayList<>(Arrays.asList(type.equals("movie")?new String[]{"热门","最新","经典","豆瓣高分","华语","欧美","动画"}:new String[]{"热门","国产剧","美剧","韩剧","日剧","综艺","纪录片"}));
+        if(catalogTag!=null&&!catalogTag.isEmpty()&&!tags.contains(catalogTag))tags.add(catalogTag);
+        return tags;
+    }
+    private void switchCatalogType(String type){
+        if(type.equals(catalogType)&&!vodSearchMode)return;
+        catalogType=type;if(!tagsFor(type).contains(catalogTag))catalogTag="热门";
+        restartDiscovery();
+    }
+    private void switchCatalogTag(String tag){if(tag.equals(catalogTag)&&!vodSearchMode)return;catalogTag=tag;restartDiscovery();}
+    /** 切回发现模式（清空搜索词与结果，按当前类型/标签重新拉片单） */
+    private void restartDiscovery(){
+        vodSearchMode=false;
+        if(query!=null)query.setText("");
+        items.clear();shown.clear();grouped.clear();
+        catalogOffset=0;catalogDone=false;catalogLoading=false;
+        renderVodHeader();updateVodEmpty();
+        if(list!=null)refresh();
+        loadCatalog(false);resetVodStatus();
+    }
+    private void exitSearch(){restartDiscovery();}
+    private void resetVodStatus(){
+        if("vod".equals(page)&&!vodSearchMode)status.setText("输入片名后点击搜索 · 已配置 "+sourcesOf("vod").size()+" 个点播源");
+    }
+    private void updateVodEmpty(){
+        if(emptyTitle==null)return;
+        if(vodSearchMode){emptyTitle.setText(items.isEmpty()&&shown.isEmpty()?"想看什么，搜一下":"正在全源搜索…");emptyHint.setText("输入片名，查找所有已启用的片源");}
+        else {emptyTitle.setText(catalogLoading?"正在加载片单…":"正在准备片单");emptyHint.setText("输入片名后点击搜索，或从片单中挑选");}
+    }
     private void loadCatalog(boolean more){
-        // 自动续页：同一时间只跑一个请求；已经到底就不再空转（避免每次移动选中项都白打一次）
-        if(more&&(catalogLoading||catalogDone))return;
+        // 自动续页：同一时间只跑一个请求；已经到底或正在搜索就不再空转
+        if(more&&(catalogLoading||catalogDone||vodSearchMode))return;
         if(more)catalogLoading=true;
-        final int token=generation;final int offset=more?catalogOffset+24:0;status.setText(more?"正在加载更多…":"正在加载"+catalogTag+"片单…");tasks.add(workers.submit(()->{try{List<Catalog.Item> cards=Discover.load(store,catalogType,catalogTag,offset);runOnUiThread(()->{if(!current(token))return;if(!more)shown.clear();else{List<Catalog.Item> usable=Discover.eligible(store,shown);shown.clear();shown.addAll(usable);}Set<String> known=new HashSet<>();for(Catalog.Item i:shown)known.add(Catalog.titleKey(i.title));int added=0;for(Catalog.Item i:Discover.eligible(store,cards))if(known.add(Catalog.titleKey(i.title))){shown.add(i);added++;}catalogOffset=offset;catalogLoading=false;if(added==0)catalogDone=true;refresh();focusGrid();status.setText(added==0?"已经到底了":"共 "+shown.size()+" 部 · 点击海报查找片源 · 到底自动加载");});}catch(Exception e){runOnUiThread(()->{if(current(token)){catalogLoading=false;status.setText("片单暂不可用，可重试或使用点播搜索");}});}}));}
+        final int token=generation;final int offset=more?catalogOffset+24:0;status.setText(more?"正在加载更多…":"正在加载"+catalogTag+"片单…");
+        tasks.add(workers.submit(()->{try{List<Catalog.Item> cards=Discover.load(store,catalogType,catalogTag,offset);runOnUiThread(()->{if(!current(token))return;if(!more)shown.clear();else{List<Catalog.Item> usable=Discover.eligible(store,shown);shown.clear();shown.addAll(usable);}Set<String> known=new HashSet<>();for(Catalog.Item i:shown)known.add(Catalog.titleKey(i.title));int added=0;for(Catalog.Item i:Discover.eligible(store,cards))if(known.add(Catalog.titleKey(i.title))){shown.add(i);added++;}catalogOffset=offset;catalogLoading=false;if(added==0)catalogDone=true;refresh();focusGrid();
+            if(shown.isEmpty()&&emptyTitle!=null){emptyTitle.setText("暂无片单内容");emptyHint.setText("可在「我的 → 首页片单来源」切换，或直接点击搜索");}
+            status.setText(!more&&shown.isEmpty()?"没有找到片单内容":(added==0?"已经到底了":"共 "+shown.size()+" 部 · 点击海报查找片源 · 到底自动加载"));});}catch(Exception e){runOnUiThread(()->{if(current(token)){catalogLoading=false;status.setText("片单暂不可用，可重试或直接搜索影片");if(emptyTitle!=null&&shown.isEmpty()){emptyTitle.setText("片单暂不可用");emptyHint.setText("点「重新加载」再试，或输入片名搜索");}}});}}));
+    }
     private void mine(){
         reset("my");
+        boolean tv=Ui.tv(this);
         LinearLayout body=Ui.column(this);mainScroll=Ui.scroll(this,body);content.addView(mainScroll,new LinearLayout.LayoutParams(-1,0,1));
-        // 顶部左右分栏：左边「我的放映厅」+ 三格统计，右边常驻配置二维码。
-        // 遥控器改一个栏目名要按几十下方向键，这张码就是替代方案：手机扫一下全在网页里改。
-        LinearLayout top=Ui.row(this);top.setGravity(Gravity.TOP);
         LinearLayout left=Ui.column(this);
-        left.addView(Ui.heading(this,"我的放映厅"));
-        left.addView(Ui.gap(this,8));
-        left.addView(Ui.label(this,"收藏喜欢的内容，接着上次的进度看",14,Ui.MUTED));
-        left.addView(Ui.gap(this,20));
+        // 顶部：品牌标 + 标题 + 副标题
+        LinearLayout header=Ui.row(this);header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView mark=Ui.label(this,"静",18,Ui.ON_ACCENT);mark.setGravity(Gravity.CENTER);mark.setBackground(Ui.circle(Ui.ACCENT));
+        int markSize=Ui.dp(this,tv?48:44);header.addView(mark,new LinearLayout.LayoutParams(markSize,markSize));
+        LinearLayout names=Ui.column(this);LinearLayout.LayoutParams namesLp=new LinearLayout.LayoutParams(0,-2,1);namesLp.setMargins(Ui.dp(this,12),0,0,0);header.addView(names,namesLp);
+        names.addView(Ui.heading(this,"我的放映厅"));names.addView(Ui.gap(this,4));
+        names.addView(Ui.label(this,"收藏喜欢的内容，接着上次的进度看",tv?14:13,Ui.MUTED));
+        left.addView(header);
+        left.addView(Ui.gap(this,tv?16:14));
+        // 三格统计：收藏 / 记录 / 片源
         LinearLayout stats=Ui.row(this);
-        String[] values={store.array("favorites").length()+"\n收藏",store.array("history").length()+"\n记录",store.array("sources").length()+"\n片源"};
-        for(String value:values){
-            TextView cell=Ui.text(this,value,19);cell.setGravity(Gravity.CENTER);cell.setBackground(Ui.shape(Ui.SURFACE,Ui.LINE));
-            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,88),1);
-            lp.setMargins(Ui.dp(this,4),0,Ui.dp(this,4),0);
-            stats.addView(cell,lp);
+        String[] counts={String.valueOf(store.array("favorites").length()),String.valueOf(store.array("history").length()),String.valueOf(store.array("sources").length())};
+        String[] labels={"收藏","记录","片源"};
+        for(int n=0;n<3;n++){
+            LinearLayout cell=Ui.column(this);cell.setGravity(Gravity.CENTER);cell.setBackground(Ui.shape(Ui.SURFACE,0));
+            TextView num=Ui.label(this,counts[n],tv?21:20,Ui.TEXT);num.setTypeface(null,android.graphics.Typeface.BOLD);num.setGravity(Gravity.CENTER);cell.addView(num);
+            cell.addView(Ui.gap(this,2));
+            TextView lab=Ui.label(this,labels[n],12,Ui.MUTED);lab.setGravity(Gravity.CENTER);cell.addView(lab);
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,tv?88:68),1);lp.setMargins(Ui.dp(this,4),0,Ui.dp(this,4),0);stats.addView(cell,lp);
         }
         left.addView(stats);
-        top.addView(left,new LinearLayout.LayoutParams(0,-2,1));
-        LinearLayout qr=Ui.column(this);qr.setGravity(Gravity.TOP|Gravity.CENTER_HORIZONTAL);
-        LinearLayout.LayoutParams qlp=new LinearLayout.LayoutParams(Ui.dp(this,150),-2);
-        qlp.setMargins(Ui.dp(this,16),0,Ui.dp(this,4),0);
-        top.addView(qr,qlp);
-        body.addView(top);
-        mineTopLeft=left;mineQrBox=qr;mineQrFitPass=0;
-        renderMineQr();
+        if(tv){
+            // 电视端：右侧常驻配置二维码（手机扫一下就能改栏目/源），高度与左列对齐
+            LinearLayout top=Ui.row(this);top.setGravity(Gravity.TOP);
+            top.addView(left,new LinearLayout.LayoutParams(0,-2,1));
+            LinearLayout qr=Ui.column(this);qr.setGravity(Gravity.TOP|Gravity.CENTER_HORIZONTAL);
+            LinearLayout.LayoutParams qlp=new LinearLayout.LayoutParams(Ui.dp(this,150),-2);qlp.setMargins(Ui.dp(this,16),0,Ui.dp(this,4),0);
+            top.addView(qr,qlp);body.addView(top);
+            mineTopLeft=left;mineQrBox=qr;mineQrFitPass=0;renderMineQr();
+        }else body.addView(left);
+        body.addView(Ui.gap(this,14));
+        // 快捷砖：我的收藏 / 观看记录
+        LinearLayout tiles=Ui.row(this);
+        LinearLayout.LayoutParams t1=new LinearLayout.LayoutParams(0,Ui.dp(this,tv?106:102),1);t1.setMargins(0,0,Ui.dp(this,5),0);
+        tiles.addView(mineTile("star","我的收藏",counts[0]+" 部影片与频道",true,()->saved("favorites")),t1);
+        LinearLayout.LayoutParams t2=new LinearLayout.LayoutParams(0,Ui.dp(this,tv?106:102),1);t2.setMargins(Ui.dp(this,5),0,0,0);
+        tiles.addView(mineTile("list","观看记录","继续上次的进度",false,()->saved("history")),t2);
+        body.addView(tiles);
+        body.addView(Ui.gap(this,18));
+        // 设置与服务：分组白底列表（每行可聚焦，整行换淡青底）
+        body.addView(Ui.label(this,"设置与服务",12,Ui.MUTED));body.addView(Ui.gap(this,6));
+        LinearLayout list=Ui.column(this);list.setBackground(Ui.shape(Ui.SURFACE,0));
+        settingsRow(list,"源管理","添加片源、启用开关、查看健康状态",this::sources);
+        settingsDivider(list);
+        settingsRow(list,"批量测活",null,()->UiDialog.list(this,"批量测活",new String[]{"所有源地址","所有直播频道"},-1,n->ProbeActivity.launch(this,n==0?"sources":"allChannels")));
+        settingsDivider(list);
+        settingsRow(list,"首页片单来源","豆瓣热门或已启用片源的最近更新",this::recommendSettings);
+        settingsDivider(list);
+        categorySubtitle=settingsRow(list,"首页推荐栏目",categorySummary(),this::categorySettings);
+        settingsDivider(list);
+        settingsRow(list,"配置导入 / 导出","备份源、收藏与观看记录",this::transfer);
+        if(!tv){settingsDivider(list);settingsRow(list,"扫码改配置","用电脑或手机浏览器修改源与栏目",this::openConfigQr);}
+        settingsDivider(list);
+        settingsRow(list,"隐私与许可","本地数据与开源信息",this::privacy);
+        settingsDivider(list);
+        settingsRow(list,"关于 静观 TV",BuildConfig.VERSION_NAME,this::about);
+        body.addView(list);
         body.addView(Ui.gap(this,20));
-        menu(body,"我的收藏","影片与频道，随时回来继续看",()->saved("favorites"));
-        menu(body,"观看记录","点播自动保存播放进度",()->saved("history"));
-        menu(body,"源管理","添加片源、启用开关、查看健康状态",this::sources);
-        menu(body,"批量测活","检查全部源或所有直播频道",()->UiDialog.list(this,"批量测活",new String[]{"所有源地址","所有直播频道"},-1,n->ProbeActivity.launch(this,n==0?"sources":"allChannels")));
-        menu(body,"首页片单来源","豆瓣热门或已启用片源的最近更新",this::recommendSettings);
-        categorySubtitle=menu(body,"首页推荐栏目",categorySummary(),this::categorySettings);
-        menu(body,"配置导入 / 导出","备份源、收藏与观看记录",this::transfer);
-        menu(body,"隐私与许可","本地数据与开源信息",this::privacy);
-        menu(body,"关于 静观 TV",getString(R.string.app_name)+" "+BuildConfig.VERSION_NAME,this::about);
         status.setText("数据保存在本机 · 无需账号");
+    }
+    /** 快捷砖：图标 + 标题 + 说明；收藏砖淡青底、记录砖白底，聚焦统一换淡青实心底 */
+    private View mineTile(String icon,String title,String subtitle,boolean accent,final Runnable action){
+        LinearLayout tile=Ui.column(this);tile.setGravity(Gravity.CENTER);tile.setPadding(Ui.dp(this,10),Ui.dp(this,9),Ui.dp(this,10),Ui.dp(this,9));
+        android.graphics.drawable.StateListDrawable bg=new android.graphics.drawable.StateListDrawable();
+        bg.addState(new int[]{android.R.attr.state_focused},Ui.shape(Ui.ACCENT_LIGHT,0));
+        bg.addState(new int[]{},Ui.shape(accent?Ui.ACCENT_SOFT:Ui.CARD,0));
+        tile.setBackground(bg);
+        ImageView iconView=new ImageView(this);NavIcon draw=new NavIcon(icon,Ui.dp(this,26),Ui.ACCENT_DEEP);draw.setBounds(0,0,Ui.dp(this,26),Ui.dp(this,26));iconView.setImageDrawable(draw);
+        tile.addView(iconView,new LinearLayout.LayoutParams(Ui.dp(this,26),Ui.dp(this,26)));
+        tile.addView(Ui.gap(this,6));
+        TextView head=Ui.label(this,title,17,accent?Ui.ACCENT_DEEP:Ui.TEXT);head.setTypeface(null,android.graphics.Typeface.BOLD);head.setGravity(Gravity.CENTER);tile.addView(head);
+        tile.addView(Ui.gap(this,3));
+        TextView sub=Ui.label(this,subtitle,12,Ui.MUTED);sub.setSingleLine(true);sub.setEllipsize(android.text.TextUtils.TruncateAt.END);sub.setGravity(Gravity.CENTER);tile.addView(sub);
+        Ui.focusable(tile,this);tile.setClickable(true);tile.setContentDescription(title);
+        tile.setOnClickListener(v->action.run());
+        tile.setOnFocusChangeListener((v,focused)->{head.setTextColor(focused?Ui.TEXT:(accent?Ui.ACCENT_DEEP:Ui.TEXT));sub.setTextColor(focused?Ui.TEXT:Ui.MUTED);});
+        return tile;
+    }
+    private TextView settingsRow(LinearLayout list,String title,String subtitle,Runnable action){
+        LinearLayout row=Ui.menuRow(this,title,subtitle,action);
+        list.addView(row,new LinearLayout.LayoutParams(-1,-2));
+        return (TextView)row.getTag();
+    }
+    private void settingsDivider(LinearLayout list){
+        View line=new View(this);line.setBackgroundColor(Ui.CHIP);list.addView(line,new LinearLayout.LayoutParams(-1,1));
+    }
+    /** 手机 / 平板：按需启动配置服务并弹出二维码（电视端走「我的」页右上角常驻码） */
+    private void openConfigQr(){
+        configEnabled=true;configGaveUp=false;configProblem=null;
+        ensureConfigServer();waitConfigQr(0);
+    }
+    private void waitConfigQr(int attempt){
+        if(!foreground||!page.equals("my")||isFinishing()||isDestroyed())return;
+        if(configProblem!=null){Ui.message(this,configProblem);return;}
+        if(configAddress!=null){showQrDialog(configAddress);return;}
+        if(attempt>=30){Ui.message(this,"配置服务启动超时，请重试");return;}
+        content.postDelayed(()->waitConfigQr(attempt+1),300);
     }
     /**
      * 画「我的」页右上角那张二维码。
@@ -636,9 +798,6 @@ public final class MainActivity extends Activity {
         // 二维码变宽会把左列挤窄，左列高度可能跟着变：再校一轮。挡住来回抖动，最多 6 轮
         if(changed&&mineQrFitPass++<6)box.post(this::fitMineQr);
     }
-    private TextView menu(LinearLayout parent,String title,String subtitle,Runnable action){LinearLayout card=Ui.panel(this);card.setBackground(Ui.focus());Ui.focusable(card,this);card.setClickable(true);card.setOnClickListener(v->action.run());card.addView(Ui.label(this,title,17,Ui.TEXT));card.addView(Ui.gap(this,5));TextView sub=Ui.label(this,subtitle,13,Ui.MUTED);card.addView(sub);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,0,0,Ui.dp(this,10));parent.addView(card,lp);
-        // 聚焦时整张卡片换成实心淡青底，副标题的灰字在淡青底上偏糊 —— 聚焦时换成深色字
-        card.setOnFocusChangeListener((v,focused)->sub.setTextColor(focused?Ui.TEXT:Ui.MUTED));return sub;}
     private void recommendSettings(){UiDialog.list(this,"首页片单来源",new String[]{"豆瓣热门（失败时使用片源）","仅使用已启用的片源"},store.object("preferences").optString("discover","douban").equals("cms")?1:0,n->{try{JSONObject preferences=store.object("preferences");preferences.put("discover",n==0?"douban":"cms");store.putObject("preferences",preferences);for(String type:new String[]{"movie","tv"})for(String tag:new String[]{"热门","最新","经典","豆瓣高分","华语","欧美","动画","国产剧","美剧","韩剧","日剧","综艺","纪录片"})store.remove(Discover.key(type,tag));home();}catch(Exception e){Ui.message(this,error(e));}});}
     /** 「我的」页里「首页推荐栏目」的副标题：列出前几个栏目名 */
     private String categorySummary(){
@@ -763,10 +922,10 @@ public final class MainActivity extends Activity {
         synchronized(tasks){for(Future<?> task:tasks)task.cancel(true);tasks.clear();}
         // 记下当前界面：万一这一步之后崩了，崩溃日志里就能看出用户在哪一屏
         LibreTvApplication.scene="page:"+next;
-        page=next;content.removeAllViews();items.clear();shown.clear();grouped.clear();list=null;query=null;searchFieldView=null;searchAction=null;searchTip=null;mineQrBox=null;mineTopLeft=null;mineQrFitPass=0;emptyTitle=null;emptyHint=null;group="全部分组";mainScroll=null;status.setText("");
+        page=next;content.removeAllViews();items.clear();shown.clear();grouped.clear();list=null;query=null;searchFieldView=null;searchAction=null;searchTip=null;mineQrBox=null;mineTopLeft=null;mineQrFitPass=0;emptyTitle=null;emptyHint=null;group="全部分组";mainScroll=null;status.setText("");vodHeader=null;recentSearchBox=null;
         // 上一页没落成的焦点恢复不能跨页生效
         pendingFocus=null;pendingListFocus=-1;
-        String selected=next.equals("live")?"live":next.equals("vod")?"vod":next.equals("home")||next.startsWith("catalog")?"home":"my";for(Map.Entry<String,Button> nav:navigation.entrySet())Ui.selectNav(nav.getValue(),nav.getKey().equals(selected));
+        String selected=next.equals("live")?"live":next.equals("vod")||next.startsWith("catalog")?"vod":next.equals("home")?"home":"my";for(Map.Entry<String,Button> nav:navigation.entrySet())Ui.selectNav(nav.getValue(),nav.getKey().equals(selected));
         // 只有二级页面才显示顶栏：一级页面（首页 / 点播 / 直播 / 我的）是主导航，
         // 顶栏留着只会占掉一整行高度，把内容挤到首屏之外。
         // 源管理的入口在「我的」里，顶栏不再重复放一个。
@@ -949,7 +1108,7 @@ public final class MainActivity extends Activity {
     private void onTypedFromPhone(String text){
         if(isFinishing()||isDestroyed())return;
         hideSearchQr();
-        if(query==null||searchAction==null)vod();
+        if(query==null||searchAction==null){Snapshot s=snapshots.get("vod");if(s!=null)s.term="";vod();}
         if(query==null)return;
         query.setText(text);
         query.setSelection(text.length());
@@ -960,19 +1119,6 @@ public final class MainActivity extends Activity {
         status.setText("已从网页收到："+text);
     }
 
-    private void createList(){
-        ListView rows=new ListView(this);rows.setDivider(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));rows.setDividerHeight(Ui.dp(this,7));rows.setChoiceMode(ListView.CHOICE_MODE_SINGLE);rows.setFocusable(true);list=rows;
-        list.setAdapter(new android.widget.BaseAdapter(){
-            public int getCount(){return shown.size();}public Object getItem(int p){return shown.get(p);}public long getItemId(int p){return p;}
-            public View getView(int p,View old,android.view.ViewGroup parent){
-                TextView text=old instanceof TextView?(TextView)old:Ui.text(MainActivity.this,"",Ui.tv(MainActivity.this)?20:17);
-                Catalog.Item item=shown.get(p);String second=item.live?item.group:item.sourceName;
-                JSONObject health=channelHealth.optJSONObject(item.url);String badge=health==null?"":health.optBoolean("ok")?"  ·  可连接 "+health.optLong("millis")+" ms":"  ·  连接异常";text.setText((store.favorite(item)?"★ ":"")+item.title+(second.isEmpty()?"":"\n"+second)+badge);text.setMinHeight(Ui.dp(MainActivity.this,68));text.setBackground(Ui.focus());text.setTextColor(Ui.TEXT);return text;
-            }});
-        list.setOnItemClickListener((parent,v,p,id)->open(shown.get(p)));
-        list.setOnItemLongClickListener((parent,v,p,id)->{itemMenu(shown.get(p));return true;});
-        content.addView(list,new LinearLayout.LayoutParams(-1,0,1));
-    }
     /**
      * 刷新列表，并保住滚动位置。
      *
@@ -1004,7 +1150,31 @@ public final class MainActivity extends Activity {
         list.setSelection(target);
         list.requestFocus();
     }
-    private void createGrid(){PosterGrid grid=new PosterGrid(this);int width=(int)(getResources().getDisplayMetrics().widthPixels/getResources().getDisplayMetrics().density)-(Ui.tv(this)?210:32);int columns=Math.max(3,width/(Ui.tv(this)?150:112));grid.setNumColumns(columns);grid.setSelector(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));grid.setHorizontalSpacing(Ui.dp(this,8));grid.setVerticalSpacing(Ui.dp(this,12));grid.setClipToPadding(false);grid.setPadding(0,Ui.dp(this,8),0,Ui.dp(this,12));int cardWidth=Math.max(88,(width-(columns-1)*8)/columns);
+    /** 内容可用宽度（dp）：扣掉侧栏或页面内边距，给网格算列数 */
+    private int gridWidth(){
+        int screen=(int)(getResources().getDisplayMetrics().widthPixels/getResources().getDisplayMetrics().density);
+        return screen-(Ui.tv(this)?210:(Ui.tablet(this)?144:32));
+    }
+    /** 网格遥控器按键：确认键在「抬起」时触发（避免抬起漏给新页面），菜单键打开条目菜单 */
+    private void bindGridKeys(final PosterGrid grid){
+        grid.setOnKeyListener((v,key,event)->{int p=grid.getSelectedItemPosition();if(p<0||p>=shown.size())return false;if(key==KeyEvent.KEYCODE_DPAD_CENTER||key==KeyEvent.KEYCODE_ENTER||key==KeyEvent.KEYCODE_NUMPAD_ENTER){int action=event.getAction();
+            // 点击放在按键「抬起」时做，不能放在按下时。
+            //
+            // 按下时就打开详情页的话，同一个按键的抬起事件会被漏给新打开的页面 ——
+            // 新页面里当前带焦点的控件会因此被"顺手"点一下（以前落在返回箭头上，
+            // 表现为详情页一开就自己关掉；落在播放键上就变成一开就自动播放）。
+            // 抬起事件被本页吃掉，漏给新页面的就只剩一次干净的按下。
+            if(action==KeyEvent.ACTION_DOWN){gridPressed=false;return true;}
+            if(action==KeyEvent.ACTION_UP&&!event.isCanceled()&&!gridPressed){gridPressed=true;grid.performItemClick(grid.getSelectedView(),p,grid.getAdapter().getItemId(p));}
+            return true;}if(key==KeyEvent.KEYCODE_MENU){if(event.getAction()==KeyEvent.ACTION_UP)itemMenu(shown.get(p));return true;}return false;});
+    }
+    private void createGrid(){
+        PosterGrid grid=new PosterGrid(this);
+        int width=gridWidth();
+        int columns=Math.max(3,width/(Ui.tv(this)?150:(Ui.tablet(this)?150:112)));
+        grid.setNumColumns(columns);grid.setSelector(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        grid.setHorizontalSpacing(Ui.dp(this,8));grid.setVerticalSpacing(Ui.dp(this,12));grid.setClipToPadding(false);grid.setPadding(0,Ui.dp(this,8),0,Ui.dp(this,12));
+        int cardWidth=Math.max(88,(width-(columns-1)*8)/columns);
         grid.setAdapter(new BaseAdapter(){public int getCount(){return shown.size();}public Object getItem(int p){return shown.get(p);}public long getItemId(int p){return p;}
             // 复用被回收的卡片：只换内容不重建视图层级，滚动时不再反复创建 View 与触发图片加载
             public View getView(int p,View old,ViewGroup parent){Catalog.Item item=shown.get(p);View card=old instanceof LinearLayout?old:Ui.poster(MainActivity.this,item,cardWidth,()->open(item));Ui.rebindPoster(MainActivity.this,card,item,()->open(item));card.setOnClickListener(null);card.setClickable(false);card.setFocusable(false);card.setTag(Integer.valueOf(p));card.setSelected(p==grid.getSelectedItemPosition());return card;}});
@@ -1015,16 +1185,20 @@ public final class MainActivity extends Activity {
         // GridView owns selection and activation: child click listeners bypass remote item clicks.
         grid.setOnItemClickListener((parent,v,p,id)->{if(p>=0&&p<shown.size())open(shown.get(p));});
         grid.setOnItemLongClickListener((parent,v,p,id)->{if(p>=0&&p<shown.size())itemMenu(shown.get(p));return true;});
-        grid.setOnKeyListener((v,key,event)->{int p=grid.getSelectedItemPosition();if(p<0||p>=shown.size())return false;if(key==KeyEvent.KEYCODE_DPAD_CENTER||key==KeyEvent.KEYCODE_ENTER||key==KeyEvent.KEYCODE_NUMPAD_ENTER){int action=event.getAction();
-            // 点击放在按键「抬起」时做，不能放在按下时。
-            //
-            // 按下时就打开详情页的话，同一个按键的抬起事件会被漏给新打开的页面 ——
-            // 新页面里当前带焦点的控件会因此被"顺手"点一下（以前落在返回箭头上，
-            // 表现为详情页一开就自己关掉；落在播放键上就变成一开就自动播放）。
-            // 抬起事件被本页吃掉，漏给新页面的就只剩一次干净的按下。
-            if(action==KeyEvent.ACTION_DOWN){gridPressed=false;return true;}
-            if(action==KeyEvent.ACTION_UP&&!event.isCanceled()&&!gridPressed){gridPressed=true;grid.performItemClick(grid.getSelectedView(),p,grid.getAdapter().getItemId(p));}
-            return true;}if(key==KeyEvent.KEYCODE_MENU){if(event.getAction()==KeyEvent.ACTION_UP)itemMenu(shown.get(p));return true;}return false;});        list=grid;content.addView(grid,new LinearLayout.LayoutParams(-1,0,1));LinearLayout empty=Ui.column(this);empty.setGravity(Gravity.CENTER);Ui.padding(empty,24);emptyTitle=Ui.heading(this,page.equals("vod")?"想看什么，搜一下":page.equals("favorites")?"还没有收藏":page.equals("history")?"最近观看会显示在这里":"正在准备片单");emptyTitle.setGravity(Gravity.CENTER);empty.addView(emptyTitle);empty.addView(Ui.gap(this,12));emptyHint=Ui.label(this,page.equals("vod")?"输入片名，查找所有已启用的片源":"发现喜欢的故事，随时回来继续看",14,Ui.MUTED);emptyHint.setGravity(Gravity.CENTER);empty.addView(emptyHint);empty.addView(Ui.gap(this,18));if(page.startsWith("catalog"))empty.addView(Ui.soft(this,"重新加载",()->loadCatalog(false)));else if(!page.equals("vod"))empty.addView(Ui.soft(this,"去发现",this::home));content.addView(empty,new LinearLayout.LayoutParams(-1,0,1));grid.setEmptyView(empty);}
+        bindGridKeys(grid);
+        list=grid;content.addView(grid,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout empty=Ui.column(this);empty.setGravity(Gravity.CENTER);Ui.padding(empty,24);
+        emptyTitle=Ui.heading(this,page.equals("vod")?"想看什么，搜一下":page.equals("favorites")?"还没有收藏":page.equals("history")?"最近观看会显示在这里":"正在准备片单");
+        emptyTitle.setGravity(Gravity.CENTER);empty.addView(emptyTitle);empty.addView(Ui.gap(this,12));
+        emptyHint=Ui.label(this,page.equals("vod")?"输入片名后点击搜索，或从片单中挑选":"发现喜欢的故事，随时回来继续看",14,Ui.MUTED);
+        emptyHint.setGravity(Gravity.CENTER);empty.addView(emptyHint);empty.addView(Ui.gap(this,18));
+        if(page.equals("vod")){
+            empty.addView(Ui.soft(this,vodSearchMode?"重新搜索":"重新加载",()->{if(vodSearchMode)searchVod();else loadCatalog(false);}));
+        }else if(page.equals("favorites")||page.equals("history")){
+            empty.addView(Ui.soft(this,"去发现",this::home));
+        }
+        content.addView(empty,new LinearLayout.LayoutParams(-1,0,1));grid.setEmptyView(empty);
+    }
     /**
      * 影片网格。
      *
@@ -1081,7 +1255,7 @@ public final class MainActivity extends Activity {
      * 手机端靠滚动到底触发（onScroll 里调到这里）。
      */
     private void maybeLoadMore(int selected){
-        if(!shouldLoadMore(page.startsWith("catalog"),selected,shown.size()))return;
+        if(!shouldLoadMore(isCatalogPage(),selected,shown.size()))return;
         loadCatalog(true);
     }
     /**
@@ -1122,23 +1296,142 @@ public final class MainActivity extends Activity {
     }
     private void filter(){
         shown.clear();String q=query==null?"":query.getText().toString().trim().toLowerCase(Locale.ROOT);
-        for(Catalog.Item item:items)if((q.isEmpty()||item.title.toLowerCase(Locale.ROOT).contains(q))&&(group.equals("全部分组")||group.equals(item.group))&&(!onlyAvailable||channelHealth.optJSONObject(item.url)!=null&&channelHealth.optJSONObject(item.url).optBoolean("ok")))shown.add(item);
-        refresh();status.setText(onlyAvailable&&shown.isEmpty()?"暂无可连接结果，请先测活或切换订阅":"共 "+shown.size()+" 项 · 长按或按菜单键收藏");
+        for(Catalog.Item item:items)if((q.isEmpty()||item.title.toLowerCase(Locale.ROOT).contains(q)||item.group.toLowerCase(Locale.ROOT).contains(q))&&(group.equals("全部分组")||group.equals(item.group))&&(!onlyAvailable||channelHealth.optJSONObject(item.url)!=null&&channelHealth.optJSONObject(item.url).optBoolean("ok")))shown.add(item);
+        updateLiveEmpty();refresh();
+        status.setText(onlyAvailable&&shown.isEmpty()?"暂无可连接结果，请先测活或切换订阅":(!items.isEmpty()&&shown.isEmpty()?"没有匹配的频道 · 换个关键词或筛选条件":"共 "+shown.size()+" 个频道 · 长按可管理收藏"));
+    }
+    private void updateLiveEmpty(){
+        if(emptyTitle==null)return;
+        if(items.isEmpty()){
+            emptyTitle.setText("暂无直播频道");
+            if(emptyHint!=null)emptyHint.setText("请先在源管理添加直播 M3U 源");
+        }else{
+            emptyTitle.setText("没有匹配的频道");
+            if(emptyHint!=null)emptyHint.setText("换个关键词、分组，或关闭「仅可连接」再试");
+        }
     }
     private List<JSONObject> sourcesOf(String type){return SourceGraph.enabled(store.array("sources"),type);}
     private void live(){
-        reset("live");onlyAvailable=false;liveSources=sourcesOf("live");content.addView(Ui.heading(this,"直播频道"));searchBox("搜索频道或节目",this::filter);
+        reset("live");onlyAvailable=false;liveSources=sourcesOf("live");
+        LinearLayout head=Ui.row(this);
+        head.addView(Ui.heading(this,"直播频道"),new LinearLayout.LayoutParams(0,-2,1));
+        head.addView(Ui.link(this,"全部测活",()->ProbeActivity.launch(this,"allChannels")));
+        content.addView(head);
+        content.addView(Ui.gap(this,8));
+        searchBox("搜索频道或节目",this::filter);
         // 源与分组都用胶囊行，不用系统 Spinner：系统下拉是默认蓝白样式，与品牌脱节，遥控器操作也不顺手
         sourceRow=Ui.row(this);
-        for(int n=0;n<liveSources.size();n++){final JSONObject source=liveSources.get(n);final int index=n;Button b=Ui.chipOutline(this,source.optString("name"),false,()->{liveSourceIndex=index;markChip(sourceRow,index);loadLive(source);});sourceRow.addView(b);}
+        for(int n=0;n<liveSources.size();n++){final JSONObject source=liveSources.get(n);final int index=n;Button b=Ui.chipOutline(this,source.optString("name"),false,()->{liveSourceIndex=index;markChip(sourceRow,index);loadLive(source);});LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);lp.setMargins(0,0,Ui.dp(this,8),0);sourceRow.addView(b,lp);}
         if(liveSources.isEmpty())sourceRow.addView(Ui.label(this,"请先添加直播 M3U 源",13,Ui.MUTED));
         HorizontalScrollView sourceScroll=new HorizontalScrollView(this);sourceScroll.setHorizontalScrollBarEnabled(false);sourceScroll.setTag("h:liveSource");sourceScroll.addView(sourceRow);
         groupRow=Ui.row(this);HorizontalScrollView groupScroll=new HorizontalScrollView(this);groupScroll.setHorizontalScrollBarEnabled(false);groupScroll.setTag("h:liveGroup");groupScroll.addView(groupRow);
-        LinearLayout pickers=Ui.column(this);pickers.addView(sourceScroll);pickers.addView(groupScroll);content.addView(pickers);
-        LinearLayout actions=Ui.row(this);actions.addView(Ui.button(this,"当前列表测活",()->{if(!shown.isEmpty())ProbeActivity.channels(this,new ArrayList<>(shown));else Ui.toast(this,"请先载入频道");}));actions.addView(Ui.button(this,"全部测活",()->ProbeActivity.launch(this,"allChannels")));Button healthy=Ui.soft(this,"仅可连接",()->{onlyAvailable=!onlyAvailable;filter();});healthy.setOnClickListener(v->{onlyAvailable=!onlyAvailable;healthy.setSelected(onlyAvailable);filter();});actions.addView(healthy);HorizontalScrollView tools=new HorizontalScrollView(this);tools.setHorizontalScrollBarEnabled(false);tools.addView(actions);content.addView(tools);createList();
+        LinearLayout pickers=Ui.column(this);pickers.addView(sourceScroll);pickers.addView(Ui.gap(this,6));pickers.addView(groupScroll);content.addView(pickers);
+        content.addView(Ui.gap(this,4));
+        LinearLayout tools=Ui.row(this);
+        Button healthy=Ui.chipOutline(this,"仅可连接",false,()->{});
+        healthy.setOnClickListener(v->{onlyAvailable=!onlyAvailable;healthy.setSelected(onlyAvailable);filter();});
+        LinearLayout.LayoutParams hlp=new LinearLayout.LayoutParams(-2,-2);hlp.setMargins(0,0,Ui.dp(this,8),0);tools.addView(healthy,hlp);
+        Button probe=Ui.soft(this,"测活当前列表",()->{if(!shown.isEmpty())ProbeActivity.channels(this,new ArrayList<>(shown));else Ui.toast(this,"请先载入频道");});
+        LinearLayout.LayoutParams plp=new LinearLayout.LayoutParams(-2,-2);plp.setMargins(0,0,Ui.dp(this,8),0);tools.addView(probe,plp);
+        HorizontalScrollView toolsScroll=new HorizontalScrollView(this);toolsScroll.setHorizontalScrollBarEnabled(false);toolsScroll.setTag("h:liveTools");toolsScroll.addView(tools);content.addView(toolsScroll);
+        content.addView(Ui.gap(this,2));
+        createChannelGrid();
         if(restoreLiveIndex>=0){liveSourceIndex=Math.min(restoreLiveIndex,Math.max(0,liveSources.size()-1));restoreLiveIndex=-1;}
         if(liveSourceIndex>=0&&liveSourceIndex<liveSources.size()){markChip(sourceRow,liveSourceIndex);loadLive(liveSources.get(liveSourceIndex));}
         if(liveSources.isEmpty())status.setText("源管理 → 添加 → 直播 M3U，支持手机和遥控器操作");
+    }
+    private void createChannelGrid(){
+        PosterGrid grid=new PosterGrid(this);
+        int width=gridWidth();
+        int target=Ui.tv(this)?300:(Ui.tablet(this)?200:172);
+        int columns=Math.max(2,width/target);
+        grid.setNumColumns(columns);grid.setSelector(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+        grid.setHorizontalSpacing(Ui.dp(this,10));grid.setVerticalSpacing(Ui.dp(this,10));grid.setClipToPadding(false);grid.setPadding(0,Ui.dp(this,8),0,Ui.dp(this,12));
+        grid.setAdapter(new BaseAdapter(){
+            public int getCount(){return shown.size();}
+            public Object getItem(int p){return shown.get(p);}
+            public long getItemId(int p){return p;}
+            public View getView(int p,View old,ViewGroup parent){
+                Catalog.Item item=shown.get(p);
+                View card=old instanceof LinearLayout?old:channelCard();
+                rebindChannel(card,item);
+                card.setOnClickListener(null);card.setClickable(false);card.setFocusable(false);
+                card.setTag(Integer.valueOf(p));
+                card.setSelected(cardSelected(p,grid.getSelectedItemPosition()));
+                return card;
+            }
+        });
+        grid.setOnScrollListener(new android.widget.AbsListView.OnScrollListener(){
+            @Override public void onScroll(AbsListView view,int first,int visible,int total){}
+            @Override public void onScrollStateChanged(AbsListView view,int state){}});
+        grid.setOnItemClickListener((parent,v,p,id)->{if(p>=0&&p<shown.size())open(shown.get(p));});
+        grid.setOnItemLongClickListener((parent,v,p,id)->{if(p>=0&&p<shown.size())itemMenu(shown.get(p));return true;});
+        bindGridKeys(grid);
+        list=grid;content.addView(grid,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout empty=Ui.column(this);empty.setGravity(Gravity.CENTER);Ui.padding(empty,24);
+        emptyTitle=Ui.heading(this,"暂无直播频道");emptyTitle.setGravity(Gravity.CENTER);empty.addView(emptyTitle);empty.addView(Ui.gap(this,12));
+        emptyHint=Ui.label(this,"请先在源管理添加直播 M3U 源",14,Ui.MUTED);emptyHint.setGravity(Gravity.CENTER);empty.addView(emptyHint);empty.addView(Ui.gap(this,18));
+        empty.addView(Ui.soft(this,"源管理",this::sources));
+        content.addView(empty,new LinearLayout.LayoutParams(-1,0,1));grid.setEmptyView(empty);
+        updateLiveEmpty();
+    }
+    /** 频道卡骨架：首行字标块 + 收藏星标，下接标题与副标题（健康状态/分组） */
+    private View channelCard(){
+        LinearLayout card=Ui.column(this);
+        card.setBackground(Ui.focus());
+        card.setPadding(Ui.dp(this,12),Ui.dp(this,11),Ui.dp(this,12),Ui.dp(this,11));
+        LinearLayout top=Ui.row(this);
+        int size=Ui.dp(this,Ui.tv(this)?52:(Ui.tablet(this)?48:44));
+        TextView abbr=Ui.label(this,"",Ui.tv(this)?16:(Ui.tablet(this)?16:17),Ui.ACCENT_DEEP);
+        abbr.setTypeface(null,android.graphics.Typeface.BOLD);abbr.setGravity(Gravity.CENTER);
+        abbr.setBackground(Ui.shape(Ui.ACCENT_SOFT,0));
+        top.addView(abbr,new LinearLayout.LayoutParams(size,size));
+        top.addView(new View(this),new LinearLayout.LayoutParams(0,1,1));
+        ImageView star=new ImageView(this);
+        NavIcon starIcon=new NavIcon("star",Ui.dp(this,16),Ui.RATING);starIcon.setBounds(0,0,Ui.dp(this,16),Ui.dp(this,16));
+        star.setImageDrawable(starIcon);
+        top.addView(star,new LinearLayout.LayoutParams(Ui.dp(this,18),Ui.dp(this,18)));
+        card.addView(top,new LinearLayout.LayoutParams(-1,-2));
+        TextView title=Ui.label(this,"",Ui.tv(this)?18:(Ui.tablet(this)?16:15),Ui.TEXT);
+        title.setTypeface(null,android.graphics.Typeface.BOLD);title.setSingleLine(true);title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tlp=new LinearLayout.LayoutParams(-1,-2);tlp.setMargins(0,Ui.dp(this,10),0,0);card.addView(title,tlp);
+        TextView sub=Ui.label(this,"",Ui.tv(this)?14:(Ui.tablet(this)?13:12),Ui.MUTED);
+        sub.setSingleLine(true);sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams slp=new LinearLayout.LayoutParams(-1,-2);slp.setMargins(0,Ui.dp(this,3),0,0);card.addView(sub,slp);
+        return card;
+    }
+    private void rebindChannel(View view,Catalog.Item item){
+        if(!(view instanceof LinearLayout))return;
+        LinearLayout card=(LinearLayout)view;
+        if(card.getChildCount()<3||!(card.getChildAt(0) instanceof LinearLayout))return;
+        LinearLayout top=(LinearLayout)card.getChildAt(0);
+        if(top.getChildCount()<3||!(top.getChildAt(0) instanceof TextView)||!(top.getChildAt(2) instanceof ImageView))return;
+        TextView abbr=(TextView)top.getChildAt(0);
+        ImageView star=(ImageView)top.getChildAt(2);
+        TextView title=(TextView)card.getChildAt(1),sub=(TextView)card.getChildAt(2);
+        abbr.setText(channelAbbr(item));
+        title.setText(item.title);
+        JSONObject health=channelHealth.optJSONObject(item.url);
+        StringBuilder detail=new StringBuilder();
+        if(!item.group.isEmpty())detail.append(item.group).append(" · ");
+        if(health==null)detail.append("未测活");
+        else if(health.optBoolean("ok"))detail.append("可连接 ").append(health.optLong("millis")).append(" ms");
+        else detail.append("连接异常");
+        sub.setText(detail.toString());
+        star.setVisibility(store.favorite(item)?View.VISIBLE:View.GONE);
+        card.setContentDescription(item.title);
+    }
+    /** 频道字标：去掉 CCTV 前缀后取前两个字，纯数字频道（CCTV-5+）退而取数字部分 */
+    private static String channelAbbr(Catalog.Item item){
+        String raw=item.title==null?"":item.title.trim();
+        String stripped=raw.replaceAll("(?i)cctv[\\s\\-]*[0-9+]*","").replaceAll("[\\s·•\\-_（）()\\[\\]【】]+","");
+        String source=stripped;
+        if(source.isEmpty()){
+            String digits=raw.replaceAll("[^0-9+]","");
+            source=digits.isEmpty()?(item.group==null?"":item.group.trim()):digits;
+        }
+        if(source.isEmpty())return "直播";
+        return source.length()<=2?source:source.substring(0,2);
     }
     /** 把胶囊行里第 index 项标成选中态 */
     private void markChip(LinearLayout row,int index){for(int n=0;n<row.getChildCount();n++)if(row.getChildAt(n) instanceof Button)((Button)row.getChildAt(n)).setSelected(n==index);}
@@ -1150,7 +1443,7 @@ public final class MainActivity extends Activity {
             for(Catalog.Item i:channels){i.sourceName=source.optString("name");i.source=source.optString("url");}store.cache("playlist:"+source.optString("url"),channels);android.util.Log.i("LibreTV-Net","Subscription loaded: "+channels.size()+" entries");
             runOnUiThread(()->{if(!current(token)||!Discover.enabled(store,"live",source.optString("url")))return;items.clear();items.addAll(channels);LinkedHashSet<String> gs=new LinkedHashSet<>();gs.add("全部分组");for(Catalog.Item i:items)if(!i.group.isEmpty())gs.add(i.group);
                 List<String> groups=new ArrayList<>(gs);group="全部分组";groupRow.removeAllViews();
-                for(String value:groups){final String name=value;Button b=Ui.chipOutline(this,name,false,()->{group=name;markChip(groupRow,groups.indexOf(name));filter();});groupRow.addView(b);}
+                for(String value:groups){final String name=value;Button b=Ui.chipOutline(this,name,false,()->{group=name;markChip(groupRow,groups.indexOf(name));filter();});LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);lp.setMargins(0,0,Ui.dp(this,8),0);groupRow.addView(b,lp);}
                 if(restoreGroup!=null&&!restoreGroup.isEmpty()){int at=groups.indexOf(restoreGroup);if(at>=0){markChip(groupRow,at);group=restoreGroup;}}
                 restoreGroup="";filter();});
         }catch(Exception e){runOnUiThread(()->{if(current(token))status.setText(items.isEmpty()?"订阅读取失败："+error(e)+" · 可在源管理中修改或测试":"更新失败，正在展示上次缓存的频道");});}}));
@@ -1159,11 +1452,109 @@ public final class MainActivity extends Activity {
         // 已经在点播页就别重建 —— 重建会把刚才的搜索结果清空：
         // 用户明明看到了一屏结果，按一下左侧导航「点播」却全没了，像是应用自己退回去了。
         if("vod".equals(page)){focusGrid();return;}
-        reset("vod");content.addView(Ui.heading(this,"全源搜索"));searchBox("输入电影或剧集名称",this::searchVod);JSONArray history=store.array("searches");if(history.length()>0){LinearLayout chips=Ui.row(this);for(int n=0;n<Math.min(5,history.length());n++){String term=history.optString(n);Button chip=Ui.chipOutline(this,term,false,()->namedSearch(term));chip.setOnLongClickListener(v->{UiDialog.confirm(this,"删除这条搜索记录？","「"+term+"」将从最近搜索中移除。","继续浏览","删除",()->{store.removeSearchHistory(term);vod();Ui.toast(this,"已删除该搜索记录");});return true;});chips.addView(chip);}HorizontalScrollView recent=new HorizontalScrollView(this);recent.setHorizontalScrollBarEnabled(false);recent.setTag("h:searchHistory");recent.addView(chips);content.addView(recent);content.addView(Ui.soft(this,"清空搜索记录",()->UiDialog.confirm(this,"清空全部搜索记录？","将删除 "+history.length()+" 条最近搜索记录，此操作不可撤销。","继续浏览","清空",()->{store.clearSearchHistory();vod();Ui.toast(this,"搜索记录已清空");})));}createGrid();int count=sourcesOf("vod").size();status.setText(count==0?"请先在源管理中添加点播源":"输入片名后点击搜索 · 已配置 "+count+" 个点播源");}
-    private void namedSearch(String name){vod();query.setText(name);searchVod();}
+        vodSearchMode=false;
+        reset("vod");
+        searchBox("搜索电影或剧集",this::submitSearch);
+        recentSearchBox=Ui.column(this);content.addView(recentSearchBox);
+        vodHeader=Ui.column(this);content.addView(vodHeader);
+        createGrid();
+        updateVodEmpty();
+        Snapshot snap=snapshots.get("vod");
+        String restore=snap==null?"":snap.term.trim();
+        if(!restore.isEmpty()&&query!=null){
+            query.setText(restore);
+            searchVod();
+        }else{
+            renderVodHeader();
+            catalogDone=false;catalogLoading=false;
+            loadCatalog(false);
+            resetVodStatus();
+        }
+    }
+    private void submitSearch(){
+        String term=query==null?"":query.getText().toString().trim();
+        if(term.isEmpty()){
+            if(vodSearchMode)exitSearch();else Ui.toast(this,"请输入片名");
+            return;
+        }
+        searchVod();
+    }
+    /** 最近搜索条：最多 8 条胶囊，点击直接搜、长按删除；无记录时整条隐藏 */
+    private void renderRecentSearches(){
+        if(recentSearchBox==null)return;
+        recentSearchBox.removeAllViews();
+        JSONArray history=store.array("searches");
+        if(history.length()==0){recentSearchBox.setVisibility(View.GONE);return;}
+        recentSearchBox.setVisibility(View.VISIBLE);
+        LinearLayout head=Ui.row(this);
+        head.addView(Ui.label(this,"最近搜索",12,Ui.MUTED),new LinearLayout.LayoutParams(0,-2,1));
+        head.addView(Ui.link(this,"清空",()->UiDialog.confirm(this,"清空全部搜索记录？","将删除 "+history.length()+" 条最近搜索记录，此操作不可撤销。","继续浏览","清空",()->{store.clearSearchHistory();renderRecentSearches();Ui.toast(this,"搜索记录已清空");})));
+        recentSearchBox.addView(head);
+        recentSearchBox.addView(Ui.gap(this,2));
+        LinearLayout chips=Ui.row(this);
+        int count=Math.min(8,history.length());
+        for(int n=0;n<count;n++){
+            final String term=history.optString(n);
+            if(term.isEmpty())continue;
+            Button chip=Ui.chipOutline(this,term,false,()->namedSearch(term));
+            chip.setOnLongClickListener(v->{UiDialog.confirm(this,"删除这条搜索记录？","「"+term+"」将从最近搜索中移除。","继续浏览","删除",()->{store.removeSearchHistory(term);renderRecentSearches();Ui.toast(this,"已删除该搜索记录");});return true;});
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);lp.setMargins(0,0,Ui.dp(this,8),0);chips.addView(chip,lp);
+        }
+        HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.setHorizontalScrollBarEnabled(false);scroll.setTag("h:searchHistory");scroll.addView(chips);
+        recentSearchBox.addView(scroll);
+        recentSearchBox.addView(Ui.gap(this,8));
+    }
+    /** 点播页顶部：搜索态显示结果栏 + 返回发现；发现态显示最近搜索 + 电影/剧集页签 + 标签片 */
+    private void renderVodHeader(){
+        if(vodHeader==null)return;
+        vodHeader.removeAllViews();
+        if(vodSearchMode){
+            if(recentSearchBox!=null)recentSearchBox.setVisibility(View.GONE);
+            String term=query==null?"":query.getText().toString().trim();
+            LinearLayout bar=Ui.row(this);
+            TextView label=Ui.label(this,"全源搜索",16,Ui.TEXT);label.setTypeface(null,android.graphics.Typeface.BOLD);
+            bar.addView(label);
+            TextView word=Ui.label(this,"· “"+term+"”",16,Ui.MUTED);word.setSingleLine(true);word.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            bar.addView(word,new LinearLayout.LayoutParams(0,-2,1));
+            bar.addView(Ui.link(this,"返回发现",this::exitSearch));
+            vodHeader.addView(bar);
+            vodHeader.addView(Ui.gap(this,6));
+            return;
+        }
+        if(recentSearchBox!=null){recentSearchBox.setVisibility(View.VISIBLE);renderRecentSearches();}
+        LinearLayout tabs=Ui.row(this);
+        tabs.addView(Ui.tabItem(this,"电影",catalogType.equals("movie"),()->switchCatalogType("movie")),new LinearLayout.LayoutParams(0,-2,1));
+        tabs.addView(Ui.tabItem(this,"剧集",catalogType.equals("tv"),()->switchCatalogType("tv")),new LinearLayout.LayoutParams(0,-2,1));
+        vodHeader.addView(tabs);
+        vodHeader.addView(Ui.gap(this,8));
+        LinearLayout tags=Ui.row(this);
+        for(final String tag:tagsFor(catalogType)){
+            Button chip=Ui.chipOutline(this,tag,tag.equals(catalogTag),()->switchCatalogTag(tag));
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);lp.setMargins(0,0,Ui.dp(this,8),0);tags.addView(chip,lp);
+        }
+        HorizontalScrollView scroll=new HorizontalScrollView(this);scroll.setHorizontalScrollBarEnabled(false);scroll.setTag("h:catalog");scroll.addView(tags);
+        vodHeader.addView(scroll);
+        vodHeader.addView(Ui.gap(this,2));
+    }
+    private void namedSearch(String name){
+        if(!"vod".equals(page)){
+            Snapshot s=snapshots.get("vod");if(s!=null)s.term="";
+            vod();
+        }
+        if(query==null)return;
+        query.setText(name);
+        searchVod();
+    }
     private void searchVod(){
+        if(query==null)return;
         String term=query.getText().toString().trim();if(term.isEmpty()){Ui.toast(this,"请输入片名");return;}List<JSONObject> sources=sourcesOf("vod");if(sources.isEmpty()){Ui.message(this,"请先在源管理添加 Apple CMS 点播源");return;}
-        ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(query.getWindowToken(),0);query.clearFocus();for(Future<?> task:tasks)task.cancel(true);tasks.clear();store.searchHistory(term);if(emptyTitle!=null)emptyTitle.setText("正在全源搜索…");final int token=++generation;items.clear();shown.clear();grouped.clear();refresh();status.setText("正在搜索 "+sources.size()+" 个源…");AtomicInteger done=new AtomicInteger(),failed=new AtomicInteger(),empty=new AtomicInteger();
+        vodSearchMode=true;renderVodHeader();
+        ((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(query.getWindowToken(),0);query.clearFocus();
+        synchronized(tasks){for(Future<?> task:tasks)task.cancel(true);tasks.clear();}
+        store.searchHistory(term);
+        if(emptyTitle!=null)emptyTitle.setText("正在全源搜索…");
+        if(emptyHint!=null)emptyHint.setText("输入片名，查找所有已启用的片源");
+        final int token=++generation;items.clear();shown.clear();grouped.clear();refresh();status.setText("正在搜索 "+sources.size()+" 个源…");AtomicInteger done=new AtomicInteger(),failed=new AtomicInteger(),empty=new AtomicInteger();
         for(JSONObject source:sources)tasks.add(workers.submit(()->{List<Catalog.Item> found=new ArrayList<>();String failure="";try{if(Discover.enabled(store,"vod",source.optString("url"))){found=Catalog.search(Net.get(cmsUrl(source.optString("url"),"videolist","wd",term)),source.optString("url"),source.optString("name"));if(found.isEmpty())empty.incrementAndGet();}}catch(Exception e){failed.incrementAndGet();failure=error(e);}final List<Catalog.Item> results=found;final String issue=failure;
             // 增量聚合：每个源到达时只处理它自己的结果。
             // 旧实现每来一个源就清空并重建 grouped 与 shown 全表（结果上千时是 O(源数×总数)），
@@ -1174,7 +1565,20 @@ public final class MainActivity extends Activity {
         Uri uri=Uri.parse(base);Uri.Builder builder=uri.buildUpon().clearQuery();for(String name:uri.getQueryParameterNames())if(!Arrays.asList("ac","wd","ids","pg").contains(name))for(String v:uri.getQueryParameters(name))builder.appendQueryParameter(name,v);
         builder.appendQueryParameter("ac",action);if(key!=null)builder.appendQueryParameter(key,value);return builder.build().toString();
     }
-    private void saved(String key){pushBack();reset(key);LinearLayout head=Ui.row(this);head.addView(Ui.heading(this,key.equals("history")?"观看记录":"我的收藏"),new LinearLayout.LayoutParams(0,-2,1));items.addAll(store.items(key));if(key.equals("history")&&!items.isEmpty())head.addView(Ui.outline(this,"清空记录",this::confirmClearHistory));content.addView(head);createGrid();shown.addAll(items);refresh();focusGrid();status.setText((key.equals("history")?"最近观看，点播自动续播":"长按卡片可管理收藏")+" · "+items.size()+" 项");}
+    private void saved(String key){
+        pushBack();reset(key);
+        items.addAll(store.items(key));
+        if(key.equals("history")&&!items.isEmpty()){
+            LinearLayout head=Ui.row(this);
+            head.addView(Ui.label(this,"共 "+items.size()+" 条观看记录",13,Ui.MUTED),new LinearLayout.LayoutParams(0,-2,1));
+            head.addView(Ui.link(this,"清空记录",this::confirmClearHistory));
+            content.addView(head);
+        }else if(key.equals("favorites")&&!items.isEmpty()){
+            content.addView(Ui.label(this,"共 "+items.size()+" 部影片与频道",13,Ui.MUTED));
+            content.addView(Ui.gap(this,4));
+        }
+        createGrid();shown.addAll(items);refresh();focusGrid();status.setText((key.equals("history")?"最近观看，点播自动续播":"长按卡片可管理收藏")+" · "+items.size()+" 项");
+    }
     /**
      * 清空全部观看记录。
      *
@@ -1239,43 +1643,14 @@ public final class MainActivity extends Activity {
         }else detail(item,null);
     }
     /**
-     * 从观看记录打开一部剧：按需重新拉一次该片的剧集列表，拿到全集再进播放页。
+     * 从观看记录打开一部剧：立即带着「看过的那一集」进入播放页开播，
+     * 全集列表交给播放页在后台补全（补全后标题集数、下一集与选集自动可用）。
      *
-     * 新记录带 vodId（剧的编号），直接按 id 取全集；
-     * 2.0.21 之前记下的老记录没有 vodId，只能按片名搜一次再取全集 ——
-     * 记录里的标题是「片名 · 第几集」，片名取第一个「 · 」之前的部分。
-     *
-     * 拉不到就退回只播这一集：源临时挂了也不能连片子都打不开。
+     * 以前是在首页先把整部剧的剧集列表拉完再进播放页：源响应慢时按完 OK
+     * 要等好几秒才有反应，看起来像没点上；现在卡片一点立刻进播放页。
      */
     private void openSeries(Catalog.Item item){
-        final String series=Catalog.seriesTitle(item);
-        status.setText("正在加载「"+series+"」的剧集…");
-        tasks.add(workers.submit(()->{
-            List<Catalog.Item> episodes=new ArrayList<>();
-            try{
-                String id=item.vodId;
-                if(id.isEmpty()){
-                    // 老记录没有 vodId：按片名搜一次，挑片名最接近的一部
-                    List<Catalog.Item> found=Catalog.search(Net.get(cmsUrl(item.source,"videolist","wd",series)),item.source,item.sourceName);
-                    if(found.isEmpty())throw new IOException("没有搜到「"+series+"」");
-                    Catalog.Item best=found.get(0);
-                    for(Catalog.Item candidate:found)if(Catalog.titleKey(candidate.title).equals(Catalog.titleKey(series))){best=candidate;break;}
-                    id=best.vodId;
-                }
-                String json=Net.get(cmsUrl(item.source,"videolist","ids",id));
-                for(List<Catalog.Item> list:Catalog.episodes(json,item.source,item.sourceName).values()){episodes=list;break;}
-            }catch(Exception e){android.util.Log.w("LibreTV-Net","resolve episodes failed: "+e.getMessage());}
-            final List<Catalog.Item> resolved=episodes;
-            runOnUiThread(()->{
-                if(resolved.isEmpty()){Ui.toast(this,"没取到这部剧的剧集列表，先看这一集");play(Collections.singletonList(item),0);return;}
-                int at=-1;
-                for(int n=0;n<resolved.size();n++)if(resolved.get(n).url.equals(item.url)){at=n;break;}
-                // 地址对不上（源换过播放地址）就退一步按集名匹配，还不行才从第一集开始
-                if(at<0){String episode=Catalog.episodeTitle(item);for(int n=0;n<resolved.size();n++)if(resolved.get(n).title.endsWith(episode)){at=n;break;}}
-                if(at<0)at=0;
-                play(resolved,at);
-            });
-        }));
+        Playback.open(this,Collections.singletonList(item),0,true);
     }
     private void detail(Catalog.Item item){detail(item,null);}
     private void detail(Catalog.Item item,List<Catalog.Item> choices){
@@ -2058,7 +2433,19 @@ public final class MainActivity extends Activity {
     @Override protected void onResume(){super.onResume();foreground=true;if(store==null)return;subscriptionTimer.removeCallbacks(subscriptionTick);subscriptionTimer.post(subscriptionTick);channelHealth=store.object("channel-health");
         // 这些页面会因为数据变化（收藏、源状态）需要重建；重建后由快照把滚动位置和焦点还原回去
         if(page.equals("favorites")||page.equals("history"))saved(page);else if(page.equals("sources"))sources();else if(page.equals("subs"))subscriptions();else if(page.equals("my"))mine();else if(page.equals("live"))filter();refreshSourceGraph();}
-    private void restorePage(Bundle saved){if(saved==null){home();return;}String next=saved.getString("page","home");String term=saved.getString("query","");if(next.equals("vod")){vod();query.setText(term);if(!term.isEmpty())searchVod();}else if(next.equals("live")){restoreLiveIndex=saved.getInt("liveSource",0);restoreGroup=saved.getString("group","");live();query.setText(term);}else if(next.equals("sources"))sources();else if(next.equals("subs"))subscriptions();else if(next.equals("my"))mine();else if(next.equals("history")||next.equals("favorites"))saved(next);else if(next.startsWith("catalog"))browse(saved.getString("catalogType","movie"),saved.getString("catalogTag","热门"));else home();}
+    private void restorePage(Bundle saved){
+        if(saved==null){home();return;}
+        String next=saved.getString("page","home");String term=saved.getString("query","");
+        if(next.equals("vod")){
+            catalogType=saved.getString("catalogType","movie");catalogTag=saved.getString("catalogTag","热门");
+            Snapshot s=snapshots.get("vod");if(s!=null)s.term="";
+            vod();
+            if(query!=null)query.setText(term);
+            if(!term.isEmpty())searchVod();
+        }else if(next.equals("live")){restoreLiveIndex=saved.getInt("liveSource",0);restoreGroup=saved.getString("group","");live();if(query!=null)query.setText(term);}
+        else if(next.equals("sources"))sources();else if(next.equals("subs"))subscriptions();else if(next.equals("my"))mine();else if(next.equals("history")||next.equals("favorites"))saved(next);
+        else if(next.startsWith("catalog"))browse(saved.getString("catalogType","movie"),saved.getString("catalogTag","热门"));else home();
+    }
     @Override protected void onSaveInstanceState(Bundle out){out.putString("page",page);out.putString("query",query==null?"":query.getText().toString());out.putString("group",group);out.putInt("liveSource",liveSourceIndex);out.putString("catalogType",catalogType);out.putString("catalogTag",catalogTag);super.onSaveInstanceState(out);}
     /**
      * 返回键：一级页面退出应用，其余情况按返回栈回上一级。
@@ -2096,7 +2483,7 @@ public final class MainActivity extends Activity {
      */
     @Override public void onWindowFocusChanged(boolean hasFocus){
         super.onWindowFocusChanged(hasFocus);
-        if(!hasFocus||!Ui.tv(this))return;
+        if(!hasFocus||!(Ui.tv(this)||Ui.tablet(this)))return;
         if(!focusInitialized){
             focusInitialized=true;
             // 初始焦点要落在左侧导航，而不是搜索框。
@@ -2119,7 +2506,7 @@ public final class MainActivity extends Activity {
                 if(home==null)return;
                 View current=getCurrentFocus();
                 if(current==null)return;
-                if(current==query)home.requestFocus();
+                if(current==query){home.requestFocus();((android.view.inputmethod.InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(decor.getWindowToken(),0);}
                 homeFocusSettled=true;
             },220+i*260);
             return;

@@ -16,6 +16,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.ui.PlayerView;
 import org.json.*;
+import java.io.IOException;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -57,6 +58,10 @@ public final class PlayerActivity extends Activity {
     private int routeGeneration;
     private SwitchTrial trial;
     private String statePlaylistFile;
+    /** 从观看记录立即开播时，整部剧的剧集列表还在后台补全（补全后 items 从 1 集变成全集） */
+    private boolean seriesPending;
+    private ExecutorService seriesWorker;
+    private Future<?> seriesTask;
     private static final long ROUTE_LOOKUP_MS=20000,SWITCH_TRIAL_MS=45000;
     private final Runnable lookupTimeout=()->{if(routeTask!=null){cancelRouteLookup();Ui.toast(this,"切源查询超时，保留当前线路");scheduleHidePanel();}};
     private final Runnable trialTimeout=()->{if(trial!=null)rollbackSwitch("目标线路连接超时");};
@@ -113,6 +118,8 @@ public final class PlayerActivity extends Activity {
             for(int n=0;n<a.length();n++)items.add(Catalog.Item.from(a.getJSONObject(n)));
             index=Math.max(0,Math.min(items.size()-1,b==null?getIntent().getIntExtra("index",0):b.getInt("stateIndex",getIntent().getIntExtra("index",0))));
             if(items.isEmpty())throw new Exception();
+            Catalog.Item start=items.get(index);
+            seriesPending=b==null?(getIntent().getBooleanExtra("expandSeries",false)&&!start.live&&!start.source.isEmpty()):b.getBoolean("stateSeriesPending",false);
         }catch(Exception e){finish();return;}
         resume=b==null?store.position(items.get(index).url):b.getLong("stateResume",store.position(items.get(index).url));autoplay=b==null||b.getBoolean("stateAutoplay",true);build();setContentView(root);immersive();
         // 缓冲提示靠轮询播放状态（这台设备上的 media3 不派发加载态回调）
@@ -152,6 +159,13 @@ public final class PlayerActivity extends Activity {
         FrameLayout.LayoutParams titleLp=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.START);
         titleLp.setMargins(Ui.dp(this,14),Ui.dp(this,14),Ui.dp(this,14),0);
         root.addView(titleBar,titleLp);titleBar.setVisibility(View.GONE);
+        // 手机端：切源独立成右上角一块，不挤进标题胶囊；与标题栏同显同隐
+        if(!Ui.tv(this)){
+            lineButton=routeButton();
+            FrameLayout.LayoutParams lineLp=new FrameLayout.LayoutParams(Ui.dp(this,82),Ui.dp(this,46),Gravity.TOP|Gravity.END);
+            lineLp.setMargins(0,Ui.dp(this,14),Ui.dp(this,14),0);
+            root.addView(lineButton,lineLp);lineButton.setVisibility(View.GONE);updateLineButton(false);
+        }
 
         // 控制区：底部悬浮的玻璃卡片，左右留边、底部留边，不再是贴着屏幕下沿的一条深色横条。
         // 直接把卡片挂在 root 上、用 FrameLayout 的 margin 控制边距 —— 多包一层容器的话，
@@ -206,9 +220,8 @@ public final class PlayerActivity extends Activity {
         titleBack=darkIcon("back","返回上一页",this::finish);bar.addView(titleBack);
         title=Ui.text(this,"",Ui.tv(this)?17:15);title.setTextColor(0xF2F5F5F7);title.setSingleLine(true);title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         // 胶囊宽度是自适应的，标题必须自己封顶，否则长片名会把胶囊拉成一条横幅
-        title.setMaxWidth(Ui.dp(this,Ui.tv(this)?520:Math.max(64,Math.min(200,getResources().getConfiguration().screenWidthDp-190))));
+        title.setMaxWidth(Ui.dp(this,Ui.tv(this)?520:Math.max(64,Math.min(200,getResources().getConfiguration().screenWidthDp-206))));
         LinearLayout.LayoutParams titleLp=new LinearLayout.LayoutParams(-2,-2);titleLp.setMargins(Ui.dp(this,8),0,0,0);bar.addView(title,titleLp);
-        if(!Ui.tv(this)){lineButton=routeButton();bar.addView(lineButton);updateLineButton(false);}
         return bar;
     }
 
@@ -279,7 +292,8 @@ public final class PlayerActivity extends Activity {
         if(lineButton==null)return;
         String label=trial!=null?"取消":live()?"换线路":"切源";
         lineButton.setText(label);lineButton.setContentDescription(trial!=null?"取消切源":live()?"换线路":"切源 / 线路");
-        lineButton.setVisibility(!live()||error?View.VISIBLE:View.GONE);
+        if(Ui.tv(this))lineButton.setVisibility(!live()||error?View.VISIBLE:View.GONE);
+        else lineButton.setVisibility(titleOn?View.VISIBLE:View.GONE);
     }
     private void showErrorActions(){if(retryButton!=null)retryButton.setVisibility(View.VISIBLE);updateLineButton(true);}
     private void hideErrorActions(){if(retryButton!=null)retryButton.setVisibility(View.GONE);updateLineButton(false);}
@@ -480,6 +494,63 @@ public final class PlayerActivity extends Activity {
         playButton.setCompoundDrawables(icon,null,null,null);
         playButton.setContentDescription(playing?"暂停":"播放");
     }
+    /** 标题行：单集待补全时先不显示「1/1」，免得刚进播放页就闪一下错的集数。 */
+    private void updateTitleText(){
+        if(title==null||items.isEmpty())return;
+        Catalog.Item item=items.get(index);
+        title.setText(item.title+((seriesPending&&items.size()==1)?"":" · "+(index+1)+"/"+items.size()));
+    }
+    /**
+     * 后台补全整部剧的剧集列表（从观看记录进入时用）。
+     *
+     * 先让这一集立刻开播，网络请求在后台做；拿到全集后只替换剧集表与当前集下标，
+     * 当前正在播放的 Catalog.Item 对象保留原引用 —— 播放器用对象身份判断「是不是同一集」，
+     * 换成新对象会让回调误以为已经切集，把正在播的视频掐掉。
+     * 拉不到就保持单集播放，不弹错也不打断。
+     */
+    private void startSeriesLookup(){
+        if(!seriesPending||seriesTask!=null||items.isEmpty())return;
+        final Catalog.Item current=items.get(index);
+        if(current.live||current.source.isEmpty()){seriesPending=false;return;}
+        final String series=Catalog.seriesTitle(current);
+        if(seriesWorker==null)seriesWorker=Executors.newSingleThreadExecutor();
+        try{
+            seriesTask=seriesWorker.submit(()->{
+                List<Catalog.Item> episodes=new ArrayList<>();
+                try{
+                    String id=current.vodId;
+                    if(id.isEmpty()){
+                        // 老记录没有 vodId：按片名搜一次，挑片名最接近的一部
+                        List<Catalog.Item> found=Catalog.search(Net.get(MainActivity.cmsUrl(current.source,"videolist","wd",series)),current.source,current.sourceName);
+                        if(found.isEmpty())throw new IOException("没有搜到「"+series+"」");
+                        Catalog.Item best=found.get(0);
+                        for(Catalog.Item candidate:found)if(Catalog.titleKey(candidate.title).equals(Catalog.titleKey(series))){best=candidate;break;}
+                        id=best.vodId;
+                    }
+                    String json=Net.get(MainActivity.cmsUrl(current.source,"videolist","ids",id));
+                    for(List<Catalog.Item> list:Catalog.episodes(json,current.source,current.sourceName).values()){episodes=list;break;}
+                }catch(Exception e){android.util.Log.w("LibreTV-Net","resolve episodes failed: "+e.getMessage());}
+                final List<Catalog.Item> resolved=episodes;
+                ui.post(()->{
+                    if(seriesTask!=null)seriesTask=null;
+                    if(isFinishing()||isDestroyed()||trial!=null||!seriesPending)return;
+                    if(items.size()!=1||items.get(index)!=current)return;
+                    seriesPending=false;
+                    if(resolved.isEmpty())return;
+                    int at=-1;
+                    for(int n=0;n<resolved.size();n++)if(resolved.get(n).url.equals(current.url)){at=n;break;}
+                    // 地址对不上（源换过播放地址）就退一步按集名匹配，还不行才从第一集开始
+                    if(at<0){String episode=Catalog.episodeTitle(current);if(!episode.isEmpty())for(int n=0;n<resolved.size();n++)if(resolved.get(n).title.endsWith(episode)){at=n;break;}}
+                    if(at<0)at=0;
+                    List<Catalog.Item> merged=new ArrayList<>(resolved);
+                    // 当前集保留原对象引用，正在进行的播放不会因身份变化被当成「切集」
+                    merged.set(at,current);
+                    items=merged;index=at;
+                    updateTitleText();
+                });
+            });
+        }catch(RejectedExecutionException e){seriesPending=false;}
+    }
     private void prepare(){
         cancelRouteLookup();
         if(trial!=null){rollbackSwitch("已取消切换，重新连接原线路");return;}
@@ -500,7 +571,7 @@ public final class PlayerActivity extends Activity {
     private void prepareMedia(Catalog.Item item,String playbackUrl,ShareResolver.Result resolved){
         if(!playbackStarted||!stillCurrent(item))return;
         endHoldSeek();lastPosition=-1L;
-        hideErrorActions();title.setText(item.title+" · "+(index+1)+"/"+items.size());
+        hideErrorActions();updateTitleText();
         if(prevButton!=null)prevButton.setContentDescription(item.live?"上一台":"上一集");
         if(nextButton!=null)nextButton.setContentDescription(item.live?"下一台":"下一集");
         if(!reconnecting)connecting=true;
@@ -681,12 +752,19 @@ public final class PlayerActivity extends Activity {
         if (!locked && !connecting) setStatus("");
     }
 
-    private void showTitle(){if(titleOn&&titleVisible())return;titleOn=true;titleBar.setAlpha(0f);titleBar.setVisibility(View.VISIBLE);Ui.fade(titleBar,1f,220,null);ui.removeCallbacks(hideTitleTask);ui.postDelayed(hideTitleTask,2800);}
+    private void showTitle(){
+        if(titleOn&&titleVisible())return;
+        titleOn=true;titleBar.setAlpha(0f);titleBar.setVisibility(View.VISIBLE);Ui.fade(titleBar,1f,220,null);
+        if(!Ui.tv(this)&&lineButton!=null){lineButton.setAlpha(0f);lineButton.setVisibility(View.VISIBLE);Ui.fade(lineButton,1f,220,null);}
+        ui.removeCallbacks(hideTitleTask);ui.postDelayed(hideTitleTask,2800);
+    }
     private void hideTitle(){
-        // 焦点停在返回键上时不收标题栏 —— 遥控器用户按 UP 走到返回键，
-        // 标题条却自己消失了，焦点就丢了，按 BACK 也回不到上一层。
-        if(titleBack!=null&&titleBack.hasFocus()){ui.removeCallbacks(hideTitleTask);ui.postDelayed(hideTitleTask,1200);return;}
-        if(!titleOn)return;titleOn=false;ui.removeCallbacks(hideTitleTask);Ui.fade(titleBar,0f,220,()->{if(titleOn)return;titleBar.setVisibility(View.GONE);titleBar.setAlpha(1f);});
+        // 焦点停在返回键（或手机端右上角切源键）上时不收标题栏，
+        // 否则带焦点的控件被整个摘掉，焦点当场变空。
+        if((titleBack!=null&&titleBack.hasFocus())||(!Ui.tv(this)&&lineButton!=null&&lineButton.hasFocus())){ui.removeCallbacks(hideTitleTask);ui.postDelayed(hideTitleTask,1200);return;}
+        if(!titleOn)return;titleOn=false;ui.removeCallbacks(hideTitleTask);
+        Ui.fade(titleBar,0f,220,()->{if(titleOn)return;titleBar.setVisibility(View.GONE);titleBar.setAlpha(1f);});
+        if(!Ui.tv(this)&&lineButton!=null)Ui.fade(lineButton,0f,220,()->{if(titleOn)return;lineButton.setVisibility(View.GONE);lineButton.setAlpha(1f);});
     }
     private void showPanel(boolean lock){
         // 状态位与实际可见性必须一致：只要面板已经不可见了，就重新弹一次，
@@ -914,6 +992,7 @@ public final class PlayerActivity extends Activity {
         panel.setVisibility(View.GONE);panel.setAlpha(1f);
         titleOn=false;
         titleBar.setVisibility(View.GONE);titleBar.setAlpha(1f);
+        if(!Ui.tv(this)&&lineButton!=null){lineButton.setVisibility(View.GONE);lineButton.setAlpha(1f);}
     }
     /**
      * 切回竖屏时系统可能重建 Activity（某些 ROM 不吃 configChanges），
@@ -1164,7 +1243,113 @@ public final class PlayerActivity extends Activity {
 
     // 选集 / 倍速 / 画面比例都用自绘弹框：系统 AlertDialog 是 Material 蓝白样式，
     // 和播放页的深色沉浸完全是两套东西，焦点反馈也不统一。
-    private void pickEpisode(){cancelRouteLookup();if(trial!=null){rollbackSwitch("已取消切源");return;}String[] labels=new String[items.size()];for(int n=0;n<labels.length;n++)labels[n]=items.get(n).title;UiDialog.list(this,"选集",labels,index,n->{save();index=n;resume=store.position(items.get(index).url);prepare();});}
+    /** 选集：深色底部弹层（概念图同款），当前集青绿实心，下方带上一集/下一集 */
+    private void pickEpisode(){
+        cancelRouteLookup();if(trial!=null){rollbackSwitch("已取消切源");return;}
+        if(items.isEmpty())return;
+        if(items.size()==1){Ui.toast(this,seriesPending?"剧集列表还在加载，请稍候":"当前只有 1 集");return;}
+        final Dialog[] holder=new Dialog[1];
+        final Button[] current={null};
+        boolean tv=Ui.tv(this)||Ui.tablet(this);
+        LinearLayout sheet=Ui.column(this);
+        sheet.setBackground(Ui.shape(0xFF171A20,0));
+        int pad=Ui.dp(this,16);
+        sheet.setPadding(pad,Ui.dp(this,14),pad,Ui.dp(this,16));
+        LinearLayout head=Ui.row(this);
+        TextView title=Ui.label(this,"选集",18,0xFFF2F4F3);title.setTypeface(null,android.graphics.Typeface.BOLD);
+        head.addView(title);
+        TextView count=Ui.label(this,"共 "+items.size()+" 集",13,0xFF9AA0A6);
+        LinearLayout.LayoutParams clp=new LinearLayout.LayoutParams(0,-2,1);clp.setMargins(Ui.dp(this,10),0,0,0);head.addView(count,clp);
+        Button close=darkIcon("close","关闭选集",()->{Dialog d=holder[0];if(d!=null)d.dismiss();},40);
+        head.addView(close);
+        sheet.addView(head);
+        sheet.addView(Ui.gap(this,10));
+        int columns=tv?6:5;
+        LinearLayout grid=Ui.column(this);LinearLayout row=null;
+        for(int n=0;n<items.size();n++){
+            if(n%columns==0){row=Ui.row(this);row.setGravity(Gravity.START);grid.addView(row);}
+            final int at=n;
+            Button cell=sheetCell(episodeCellLabel(items.get(n),n),n==index,()->{Dialog d=holder[0];if(d!=null)d.dismiss();chooseEpisode(at);});
+            if(n==index)current[0]=cell;
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,Ui.dp(this,42),1);
+            lp.setMargins(Ui.dp(this,3),Ui.dp(this,3),Ui.dp(this,3),Ui.dp(this,3));
+            row.addView(cell,lp);
+        }
+        if(row!=null){
+            int rem=items.size()%columns;
+            if(rem!=0)for(int n=rem;n<columns;n++)row.addView(new View(this),new LinearLayout.LayoutParams(0,1,1));
+        }
+        ScrollView scroll=new ScrollView(this);scroll.setClipToPadding(false);scroll.setVerticalScrollBarEnabled(false);
+        if(Ui.tv(this)){scroll.setFocusable(false);scroll.setFocusableInTouchMode(false);scroll.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);}
+        scroll.addView(grid);
+        int viewport=Math.round(getResources().getDisplayMetrics().heightPixels*0.5f);
+        int estimated=((items.size()+columns-1)/columns)*Ui.dp(this,48)+Ui.dp(this,8);
+        sheet.addView(scroll,new LinearLayout.LayoutParams(-1,Math.min(viewport,estimated)));
+        sheet.addView(Ui.gap(this,10));
+        LinearLayout nav=Ui.row(this);
+        LinearLayout.LayoutParams plp=new LinearLayout.LayoutParams(0,Ui.dp(this,44),1);plp.setMargins(Ui.dp(this,3),0,Ui.dp(this,3),0);
+        nav.addView(sheetNav("上一集",()->{Dialog d=holder[0];if(d!=null)d.dismiss();change(-1);}),plp);
+        LinearLayout.LayoutParams nlp=new LinearLayout.LayoutParams(0,Ui.dp(this,44),1);nlp.setMargins(Ui.dp(this,3),0,Ui.dp(this,3),0);
+        nav.addView(sheetNav("下一集",()->{Dialog d=holder[0];if(d!=null)d.dismiss();change(1);}),nlp);
+        sheet.addView(nav);
+        Dialog dialog=new Dialog(this,0);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setContentView(sheet);
+        dialog.setCanceledOnTouchOutside(true);
+        Window win=dialog.getWindow();
+        if(win!=null){win.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));win.setDimAmount(0.55f);}
+        holder[0]=dialog;
+        dialog.setOnShowListener(d->{
+            Window w=dialog.getWindow();
+            if(w==null)return;
+            int screenW=getResources().getDisplayMetrics().widthPixels;
+            int width=tv?Math.min(screenW-Ui.dp(this,48),Ui.dp(this,760)):screenW;
+            w.setLayout(width,ViewGroup.LayoutParams.WRAP_CONTENT);
+            w.setGravity(tv?Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL:Gravity.BOTTOM);
+        });
+        dialog.show();
+        if(Ui.tv(this)&&current[0]!=null){final Button target=current[0];target.post(()->{if(holder[0]!=null&&holder[0].isShowing())target.requestFocus();});}
+    }
+    /** 选集弹层里的一格：常态深灰块、当前集青绿实心、焦点淡青实心 + 深字 */
+    private Button sheetCell(String label,boolean active,Runnable action){
+        Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextSize(15);b.setSingleLine(true);b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        b.setPadding(Ui.dp(this,4),0,Ui.dp(this,4),0);b.setMinHeight(Ui.dp(this,42));
+        StateListDrawable bg=new StateListDrawable();
+        bg.addState(new int[]{android.R.attr.state_focused},Ui.shape(Ui.ACCENT_LIGHT,0));
+        bg.addState(new int[]{android.R.attr.state_selected},Ui.shape(Ui.ACCENT,0));
+        bg.addState(new int[]{},Ui.shape(0xFF232830,0));
+        b.setBackground(bg);
+        b.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_focused},{-android.R.attr.state_focused}},new int[]{Ui.TEXT,active?0xFFFFFFFF:0xFFE8ECEF}));
+        b.setSelected(active);b.setContentDescription(label);b.setOnClickListener(v->action.run());
+        Ui.focusable(b,this);if(Build.VERSION.SDK_INT>=21)b.setStateListAnimator(null);
+        return b;
+    }
+    /** 选集弹层底部「上一集/下一集」：深灰块，焦点淡青实心 */
+    private Button sheetNav(String label,Runnable action){
+        Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextSize(15);b.setPadding(0,0,0,0);b.setMinHeight(Ui.dp(this,44));
+        StateListDrawable bg=new StateListDrawable();
+        bg.addState(new int[]{android.R.attr.state_focused},Ui.shape(Ui.ACCENT_LIGHT,0));
+        bg.addState(new int[]{},Ui.shape(0xFF232830,0));
+        b.setBackground(bg);
+        b.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_focused},{-android.R.attr.state_focused}},new int[]{Ui.TEXT,0xFFF2F4F3}));
+        b.setContentDescription(label);b.setOnClickListener(v->action.run());
+        Ui.focusable(b,this);if(Build.VERSION.SDK_INT>=21)b.setStateListAnimator(null);
+        return b;
+    }
+    /** 集名缩写：第 N 集显示两位数字（01/02…），其余集名保留原文 */
+    private static String episodeCellLabel(Catalog.Item item,int position){
+        String name=Catalog.episodeTitle(item);
+        if(name.isEmpty())name="第"+(position+1)+"集";
+        java.util.regex.Matcher m=java.util.regex.Pattern.compile("^第?\\s*(\\d+)\\s*集?$").matcher(name.trim());
+        if(m.matches()){
+            try{return String.format(java.util.Locale.ROOT,"%02d",Integer.parseInt(m.group(1)));}catch(Exception ignored){return m.group(1);}
+        }
+        return name;
+    }
+    private void chooseEpisode(int at){
+        if(at<0||at>=items.size())return;
+        save();index=at;resume=store.position(items.get(index).url);prepare();
+    }
     // Global to this device, only for VOD. Selecting 1.0× resets to normal.
     private void pickSpeed(){
         if(items.isEmpty())return;
@@ -1179,7 +1364,7 @@ public final class PlayerActivity extends Activity {
     }
     private void pickRatio(){String[] labels={"适应屏幕","填满屏幕","裁切放大"};UiDialog.list(this,"画面显示",labels,-1,n->video.setResizeMode(new int[]{androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT,androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL,androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM}[n]));}
     private void save(){if(trial==null&&player!=null&&boundItem!=null&&stillCurrent(boundItem)){resume=player.getCurrentPosition();autoplay=player.getPlayWhenReady();store.remember(boundItem,resume);}}
-    private void change(int delta){cancelRouteLookup();if(trial!=null){rollbackSwitch("已取消切源，请再次切集");return;}int next=index+delta;if(next<0||next>=items.size()){Ui.toast(this,"没有更多剧集");return;}save();index=next;resume=store.position(items.get(index).url);autoplay=true;prepare();}
+    private void change(int delta){cancelRouteLookup();if(trial!=null){rollbackSwitch("已取消切源，请再次切集");return;}int next=index+delta;if(next<0||next>=items.size()){Ui.toast(this,next>=items.size()&&seriesPending?"剧集列表还在加载，请稍候":"没有更多剧集");return;}save();index=next;resume=store.position(items.get(index).url);autoplay=true;prepare();}
     // Hiding the system bars in an immersive way makes Android 11 and newer raise the
     // "immersive mode confirmation" overlay, which takes the input focus and swallows the
     // next key press. Televisions keep the immersive flags, where no such overlay exists,
@@ -1189,7 +1374,7 @@ public final class PlayerActivity extends Activity {
         else getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN,WindowManager.LayoutParams.FLAG_FULLSCREEN);
     }
     @Override public void onWindowFocusChanged(boolean has){super.onWindowFocusChanged(has);if(has)immersive();}
-    @Override protected void onStart(){super.onStart();playbackStarted=true;ui.removeCallbacks(bufferWatch);ui.postDelayed(bufferWatch,400);if(!items.isEmpty())prepare();}
+    @Override protected void onStart(){super.onStart();playbackStarted=true;ui.removeCallbacks(bufferWatch);ui.postDelayed(bufferWatch,400);if(!items.isEmpty()){prepare();if(seriesPending)startSeriesLookup();}}
     @Override protected void onResume(){super.onResume();}
     @Override protected void onPause(){endHoldSeek();super.onPause();}
     @Override protected void onStop(){playbackStarted=false;cancelRouteLookup();boolean restoring=trial!=null;if(restoring)restoreTrialState();invalidateResolution();endHoldSeek();endBuffering();ui.removeCallbacks(bufferWatch);if(!restoring)save();releasePlayer();if(video!=null)video.setKeepScreenOn(false);super.onStop();}
@@ -1411,10 +1596,12 @@ public final class PlayerActivity extends Activity {
         out.putInt("stateIndex",pending==null?index:pending.oldIndex);
         out.putLong("stateResume",pending!=null?pending.oldPosition:player!=null&&boundItem!=null?player.getCurrentPosition():resume);
         out.putBoolean("stateAutoplay",pending!=null?pending.oldAutoplay:player!=null&&boundItem!=null?player.getPlayWhenReady():autoplay);
+        out.putBoolean("stateSeriesPending",seriesPending);
     }
     @Override protected void onDestroy(){
         cancelRouteLookup();ui.removeCallbacks(trialTimeout);invalidateResolution();
         if(routeWorker!=null){routeWorker.shutdownNow();routeWorker=null;}
+        if(seriesWorker!=null){seriesWorker.shutdownNow();seriesWorker=null;}
         if(resolver!=null){resolver.shutdownNow();resolver=null;}
         if(isFinishing()){Playback.deletePlaylist(this,getIntent().getStringExtra("playlistFile"));Playback.deletePlaylist(this,statePlaylistFile);}
         super.onDestroy();
