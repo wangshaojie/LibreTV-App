@@ -424,14 +424,17 @@ public final class PlayerActivity extends Activity {
      * 42dp 的图标在触摸设备上依然够点。
      */
     private Button darkIcon(String key,String label,Runnable run,int sizeDp){
-        Button b=new Button(this);b.setAllCaps(false);b.setText("");b.setMinWidth(Ui.dp(this,sizeDp));b.setMinHeight(Ui.dp(this,sizeDp));b.setPadding(Ui.dp(this,12),0,Ui.dp(this,12),0);
+        Button b=new Button(this);
+        // 必须紧跟在构造之后清掉抬升动画：Android 5.0 的 setStateListAnimator(null) 只把目标置空、
+        // 不取消正在跑的动画，若先改过选中/聚焦等状态再清，会留下目标为空的动画帧，下一帧 native abort。
+        if(android.os.Build.VERSION.SDK_INT>=21)b.setStateListAnimator(null);
+        b.setAllCaps(false);b.setText("");b.setMinWidth(Ui.dp(this,sizeDp));b.setMinHeight(Ui.dp(this,sizeDp));b.setPadding(Ui.dp(this,12),0,Ui.dp(this,12),0);
         final NavIcon icon=new NavIcon(key,Ui.dp(this,22),0xFFF2F4F3);icon.setBounds(0,0,Ui.dp(this,22),Ui.dp(this,22));
         b.setCompoundDrawables(icon,null,null,null);b.setGravity(Gravity.CENTER);
         b.setBackground(darkState());
         b.setContentDescription(label);Ui.focusable(b,this);b.setOnClickListener(v->run.run());
         // 聚焦底是青绿实色块，图标必须换成白色才看得见；失焦后交回常态白图标
         b.setOnFocusChangeListener((v,focused)->icon.setColor(focused?0xFFFFFFFF:0xFFF2F4F3));
-        if(android.os.Build.VERSION.SDK_INT>=21)b.setStateListAnimator(null);
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(Ui.dp(this,sizeDp),Ui.dp(this,sizeDp));lp.setMargins(Ui.dp(this,3),Ui.dp(this,3),Ui.dp(this,3),Ui.dp(this,3));b.setLayoutParams(lp);return b;
     }
     /**
@@ -1325,7 +1328,11 @@ public final class PlayerActivity extends Activity {
     }
     /** 选集弹层里的一格：常态深灰块、当前集青绿实心、焦点淡青实心 + 深字 */
     private Button sheetCell(String label,boolean active,Runnable action){
-        Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextSize(15);b.setSingleLine(true);b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        Button b=new Button(this);
+        // 必须先清抬升动画再 setSelected：Android 5.0 上动画一旦被状态变化启动，
+        // 再调 setStateListAnimator(null) 只会把目标置空、不取消动画，下一帧就拿 null 调 setTranslationZ 崩溃。
+        if(Build.VERSION.SDK_INT>=21)b.setStateListAnimator(null);
+        b.setText(label);b.setAllCaps(false);b.setTextSize(15);b.setSingleLine(true);b.setEllipsize(android.text.TextUtils.TruncateAt.END);
         b.setPadding(Ui.dp(this,4),0,Ui.dp(this,4),0);b.setMinHeight(Ui.dp(this,42));
         StateListDrawable bg=new StateListDrawable();
         bg.addState(new int[]{android.R.attr.state_focused},Ui.shape(Ui.ACCENT_LIGHT,0));
@@ -1334,19 +1341,21 @@ public final class PlayerActivity extends Activity {
         b.setBackground(bg);
         b.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_focused},{-android.R.attr.state_focused}},new int[]{Ui.TEXT,active?0xFFFFFFFF:0xFFE8ECEF}));
         b.setSelected(active);b.setContentDescription(label);b.setOnClickListener(v->action.run());
-        Ui.focusable(b,this);if(Build.VERSION.SDK_INT>=21)b.setStateListAnimator(null);
+        Ui.focusable(b,this);
         return b;
     }
     /** 选集弹层底部「上一集/下一集」：深灰块，焦点淡青实心 */
     private Button sheetNav(String label,Runnable action){
-        Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextSize(15);b.setPadding(0,0,0,0);b.setMinHeight(Ui.dp(this,44));
+        Button b=new Button(this);
+        if(Build.VERSION.SDK_INT>=21)b.setStateListAnimator(null);
+        b.setText(label);b.setAllCaps(false);b.setTextSize(15);b.setPadding(0,0,0,0);b.setMinHeight(Ui.dp(this,44));
         StateListDrawable bg=new StateListDrawable();
         bg.addState(new int[]{android.R.attr.state_focused},Ui.shape(Ui.ACCENT_LIGHT,0));
         bg.addState(new int[]{},Ui.shape(0xFF232830,0));
         b.setBackground(bg);
         b.setTextColor(new android.content.res.ColorStateList(new int[][]{{android.R.attr.state_focused},{-android.R.attr.state_focused}},new int[]{Ui.TEXT,0xFFF2F4F3}));
         b.setContentDescription(label);b.setOnClickListener(v->action.run());
-        Ui.focusable(b,this);if(Build.VERSION.SDK_INT>=21)b.setStateListAnimator(null);
+        Ui.focusable(b,this);
         return b;
     }
     /** 集名缩写：第 N 集显示两位数字（01/02…），其余集名保留原文 */

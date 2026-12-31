@@ -210,8 +210,12 @@ final class Ui {
         return state;
     }
     static TextView text(Context c,String value,int size){TextView t=new TextView(c);t.setText(value);t.setTextSize(size);t.setTextColor(TEXT);t.setPadding(dp(c,8),dp(c,8),dp(c,8),dp(c,8));return t;}
-    static Button button(Context c,String name,Runnable action){Button b=new Button(c);b.setText(name);b.setTextColor(TEXT);b.setTextSize(15);b.setAllCaps(false);b.setBackground(focus());b.setMinHeight(dp(c,48));b.setPadding(dp(c,14),0,dp(c,14),0);b.setOnClickListener(v->action.run());b.setContentDescription(name);
-        focusable(b,c);plain(b);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,dp(c,48));lp.setMargins(dp(c,3),dp(c,3),dp(c,3),dp(c,3));b.setLayoutParams(lp);return b;}
+    static Button button(Context c,String name,Runnable action){
+        // 创建后立刻清掉抬升动画：Android 5.0 的 setStateListAnimator(null) 只把动画目标置空、
+        // 不取消正在跑的动画，等按钮状态变过（选中/按下/聚焦）再清会留下一个目标为空的动画帧，下一帧直接崩溃。
+        Button b=new Button(c);plain(b);
+        b.setText(name);b.setTextColor(TEXT);b.setTextSize(15);b.setAllCaps(false);b.setBackground(focus());b.setMinHeight(dp(c,48));b.setPadding(dp(c,14),0,dp(c,14),0);b.setOnClickListener(v->action.run());b.setContentDescription(name);
+        focusable(b,c);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,dp(c,48));lp.setMargins(dp(c,3),dp(c,3),dp(c,3),dp(c,3));b.setLayoutParams(lp);return b;}
     /**
      * 焦点能力按端区分。
      *
@@ -356,7 +360,7 @@ final class Ui {
      * 方块图标按钮：返回 / 回首页等二级页面入口统一用它。
      * 电视端没有浏览器地址栏，返回必须是显式可见的实体按钮。
      */
-    static Button icon(Context c,String key,String label,Runnable action){Button b=new Button(c);b.setBackground(iconState());b.setMinWidth(dp(c,48));b.setMinHeight(dp(c,48));b.setPadding(dp(c,12),0,dp(c,12),0);final NavIcon icon=new NavIcon(key,dp(c,22),ACCENT);icon.setBounds(0,0,dp(c,22),dp(c,22));b.setCompoundDrawables(icon,null,null,null);b.setGravity(Gravity.CENTER);b.setContentDescription(label);focusable(b,c);b.setOnClickListener(v->action.run());plain(b);b.setOnFocusChangeListener((v,focused)->icon.setColor(focused?ON_ACCENT:ACCENT));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(c,48),dp(c,48));lp.setMargins(dp(c,3),dp(c,3),dp(c,3),dp(c,3));b.setLayoutParams(lp);return b;}
+    static Button icon(Context c,String key,String label,Runnable action){Button b=new Button(c);plain(b);b.setBackground(iconState());b.setMinWidth(dp(c,48));b.setMinHeight(dp(c,48));b.setPadding(dp(c,12),0,dp(c,12),0);final NavIcon icon=new NavIcon(key,dp(c,22),ACCENT);icon.setBounds(0,0,dp(c,22),dp(c,22));b.setCompoundDrawables(icon,null,null,null);b.setGravity(Gravity.CENTER);b.setContentDescription(label);focusable(b,c);b.setOnClickListener(v->action.run());b.setOnFocusChangeListener((v,focused)->icon.setColor(focused?ON_ACCENT:ACCENT));LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(c,48),dp(c,48));lp.setMargins(dp(c,3),dp(c,3),dp(c,3),dp(c,3));b.setLayoutParams(lp);return b;}
     /**
      * 图标按钮的底：常态白块，聚焦深青实色块（配白色图标）。
      *
@@ -415,6 +419,8 @@ final class Ui {
         //   3) 输入区聚焦时只是加一圈边框、内部仍是白底，所以 × 始终用深青；
         //      若跟着焦点换成白色，白 × 压在白底上会直接看不见。
         ImageButton clear=new ImageButton(c);
+        // 创建后立刻关掉抬升动画（见 button()）
+        if(Build.VERSION.SDK_INT>=21)clear.setStateListAnimator(null);
         NavIcon cross=new NavIcon("close",dp(c,20),ACCENT_DEEP);
         clear.setImageDrawable(cross);
         clear.setScaleType(ImageView.ScaleType.CENTER);
@@ -423,8 +429,6 @@ final class Ui {
         clear.setContentDescription("清除搜索词");
         focusable(clear,c);
         clear.setVisibility(View.GONE);
-        // ImageButton 继承的是 ImageView，不是 Button，plain() 用不上，直接关掉抬升动画
-        if(Build.VERSION.SDK_INT>=21)clear.setStateListAnimator(null);
         clear.setOnClickListener(v->{e.setText("");});
         // 聚焦时深青实心方块 + 白图标（扁平化后一律直角，圆形只留给本身就是圆的图标）
 
@@ -447,6 +451,7 @@ final class Ui {
         // 也会在「文本块」前预留 compoundDrawablePadding，图标整体左移近 30px
         // （实测偏移 -28.5px，明显不在按钮正中）。ImageButton 由 ImageView 自行居中。
         ImageButton go=new ImageButton(c);
+        if(Build.VERSION.SDK_INT>=21)go.setStateListAnimator(null);
         NavIcon glass=new NavIcon("search",dp(c,26),ACCENT_DEEP);
         go.setImageDrawable(glass);
         go.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -456,7 +461,6 @@ final class Ui {
         go.setOnClickListener(v->action.run());
         // 底色变浅了，图标颜色必须跟着焦点走，否则深青图标压在深青底上会看不见
         go.setOnFocusChangeListener((v,focused)->glass.setColor(focused?ON_ACCENT:ACCENT_DEEP));
-        if(Build.VERSION.SDK_INT>=21)go.setStateListAnimator(null);
         // 负边距：按钮往左压 2dp，两块看上去是同一个控件的两半，而不是拼在一起的两个控件
         LinearLayout.LayoutParams goLp=new LinearLayout.LayoutParams(dp(c,tv(c)?64:58),h);
         goLp.setMargins(-dp(c,2),0,0,0);
