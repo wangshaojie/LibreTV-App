@@ -231,8 +231,19 @@ public class Issue11SpeedRegressionTest {
         if(Ui.tv(activity))clickControl(activity,boundIsLive(activity)?"下一台":"下一集");
         else{
             clickControl(activity,"选集");
-            clickDialogText(item.title);
+            clickDialogText(sheetCellLabel(activity,item));
         }
+    }
+    /** 新版选集弹层用两位集号数字格（第 2 集 → 02），按目标集在播放列表里的位置算标签。 */
+    private String sheetCellLabel(PlayerActivity activity,Catalog.Item target)throws Exception{
+        Field itemsField=PlayerActivity.class.getDeclaredField("items");itemsField.setAccessible(true);
+        int[] position={-1};
+        i.runOnMainSync(()->{try{
+            List<?> items=(List<?>)itemsField.get(activity);
+            for(int n=0;n<items.size();n++)if(((Catalog.Item)items.get(n)).title.equals(target.title)){position[0]=n;break;}
+        }catch(Exception e){throw new RuntimeException(e);}});
+        assertTrue("Episode missing from player list: "+target.title,position[0]>=0);
+        return String.format(java.util.Locale.ROOT,"%02d",position[0]+1);
     }
     private boolean boundIsLive(PlayerActivity activity){
         boolean[] live={false};

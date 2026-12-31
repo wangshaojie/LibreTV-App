@@ -118,14 +118,20 @@ public final class DetailActivity extends Activity {
             int width=synopsis.getWidth()-synopsis.getPaddingLeft()-synopsis.getPaddingRight();
             if(width<=0)return;
             CharSequence s=synopsis.getText();
-            if(s==null||s.length()==0){toggle.setVisibility(View.GONE);return;}
-            StaticLayout layout=new StaticLayout(s,synopsis.getPaint(),width,android.text.Layout.Alignment.ALIGN_NORMAL,1f,0f,false);
-            toggle.setVisibility(layout.getLineCount()>3?View.VISIBLE:View.GONE);
+            boolean show=false;
+            if(s!=null&&s.length()>0){
+                StaticLayout layout=new StaticLayout(s,synopsis.getPaint(),width,android.text.Layout.Alignment.ALIGN_NORMAL,1f,0f,false);
+                show=layout.getLineCount()>3;
+            }
+            int wanted=show?View.VISIBLE:View.GONE;
+            // 可见性没变就什么都不做：全局布局回调里每次都 requestLayout 会把详情页拖进无限布局循环，
+            // 主线程永远回不到空闲（自动化测试等空闲会超时，实机上也一直占着 CPU）。
+            if(toggle.getVisibility()==wanted)return;
+            toggle.setVisibility(wanted);
             // 首次测量发生在布局过程中，通知父容器重新量一次高度，否则卡片会保持 3 行时的高度把按钮裁掉
             card.requestLayout();
         };
         synopsis.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,orr,ob)->refreshToggle.run());
-        synopsis.getViewTreeObserver().addOnGlobalLayoutListener(()->refreshToggle.run());
         synopsis.post(refreshToggle);
         toggle.setOnClickListener(v->{boolean expanded=synopsis.getMaxLines()!=3;synopsis.setMaxLines(expanded?3:Integer.MAX_VALUE);toggle.setText(expanded?"展开全文":"收起");});
         body.addView(card);body.addView(Ui.gap(this,14));

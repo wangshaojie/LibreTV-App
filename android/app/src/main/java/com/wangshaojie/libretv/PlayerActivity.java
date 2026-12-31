@@ -136,7 +136,7 @@ public final class PlayerActivity extends Activity {
         // 炭黑底（不是纯黑，纯黑在老电视上边缘会发毛），视频铺满后基本看不见它，
         // 露出来的那几像素缝隙也跟画面融在一起。
         root.setBackground(new android.graphics.drawable.ColorDrawable(0xFF0B0D10));
-        video=new PlayerView(this);video.setUseController(false);video.setBackgroundColor(Color.BLACK);video.setFocusable(false);
+        video=new PlayerView(this);video.setUseController(false);clearLiftAnimators(video);video.post(()->clearLiftAnimators(video));video.setBackgroundColor(Color.BLACK);video.setFocusable(false);
         video.setOnTouchListener(this::onVideoTouch);
         root.addView(video,new FrameLayout.LayoutParams(-1,-1));
 
@@ -401,6 +401,19 @@ public final class PlayerActivity extends Activity {
      * 放在深色画面上是一块刺眼的白方块。焦点态换成青绿实色块，
      * 遥控器移动焦点时依然看得出来停在哪。
      */
+    /**
+     * 清掉视图树里残留的系统抬升动画。
+     *
+     * media3 的 PlayerView 即使关掉控制器，也会先建出一套控制器布局，里面带两个系统 Button
+     * （快进/快退），它们仍挂着 Material 的 stateListAnimator。Android 5.0 上这套动画用
+     * WeakReference 持有按钮，按钮被回收后动画帧会拿 null 目标调 setTranslationZ，直接
+     * JNI abort 整个进程。我们自己的按钮都在创建时就清掉了，这里把播放器内部的也一并清掉。
+     */
+    private static void clearLiftAnimators(View view){
+        if(Build.VERSION.SDK_INT<21)return;
+        if(view.getStateListAnimator()!=null)view.setStateListAnimator(null);
+        if(view instanceof ViewGroup){ViewGroup group=(ViewGroup)view;for(int n=0;n<group.getChildCount();n++)clearLiftAnimators(group.getChildAt(n));}
+    }
     private Button darkIcon(String key,String label,Runnable run){return darkIcon(key,label,run,46);}
 
     /**
