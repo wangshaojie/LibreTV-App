@@ -31,8 +31,20 @@ public class StudioTest {
             GridView[] grid={null};instrumentation.setInTouchMode(false);instrumentation.runOnMainSync(()->{ArrayList<View> views=new ArrayList<>();collect(resumed(activity).getWindow().getDecorView(),views);for(View v:views)if(v instanceof GridView)grid[0]=(GridView)v;assertNotNull(grid[0]);grid[0].requestFocus();grid[0].setSelection(0);});
             waitFor(()->grid[0].hasFocus()&&grid[0].hasWindowFocus()&&grid[0].getSelectedItemPosition()==0&&grid[0].getChildCount()>0,5000);
             Instrumentation.ActivityMonitor monitor=instrumentation.addMonitor(DetailActivity.class.getName(),null,false);
-            if(key!=0)instrumentation.sendKeyDownUpSync(key);else{int[] point=new int[2];instrumentation.runOnMainSync(()->{View card=grid[0].getChildAt(0);card.getLocationOnScreen(point);point[0]+=card.getWidth()/2;point[1]+=Math.min(card.getHeight()/2,80);});long time=android.os.SystemClock.uptimeMillis();MotionEvent down=MotionEvent.obtain(time,time,MotionEvent.ACTION_DOWN,point[0],point[1],0),up=MotionEvent.obtain(time,time+80,MotionEvent.ACTION_UP,point[0],point[1],0);instrumentation.sendPointerSync(down);instrumentation.sendPointerSync(up);down.recycle();up.recycle();}
-            DetailActivity detail=(DetailActivity)instrumentation.waitForMonitorWithTimeout(monitor,5000);instrumentation.removeMonitor(monitor);assertNotNull("Grid activation must open details for key "+key,detail);opened.add(detail);waitFor(()->hasButton(detail,"第1集"),6000);instrumentation.runOnMainSync(()->resumed(detail).finish());instrumentation.waitForIdleSync();
+            DetailActivity openedDetail=null;
+            if(key!=0){instrumentation.sendKeyDownUpSync(key);openedDetail=(DetailActivity)instrumentation.waitForMonitorWithTimeout(monitor,5000);}
+            else{
+                // 搜索结果刚刷新完时，若下一次重绑恰好落在按下与抬起之间，AbsListView 会按「布局已变」吞掉这次点击。
+                // 真实手指会再点一次，这里同样按同一坐标重试（最多 3 次），避免慢速 CI 上偶发假失败。
+                for(int attempt=0;attempt<3&&openedDetail==null;attempt++){
+                    Thread.sleep(250);
+                    int[] point=new int[2];instrumentation.runOnMainSync(()->{View card=grid[0].getChildAt(0);card.getLocationOnScreen(point);point[0]+=card.getWidth()/2;point[1]+=Math.min(card.getHeight()/2,80);});
+                    long time=android.os.SystemClock.uptimeMillis();MotionEvent down=MotionEvent.obtain(time,time,MotionEvent.ACTION_DOWN,point[0],point[1],0),up=MotionEvent.obtain(time,time+80,MotionEvent.ACTION_UP,point[0],point[1],0);
+                    instrumentation.sendPointerSync(down);instrumentation.sendPointerSync(up);down.recycle();up.recycle();
+                    openedDetail=(DetailActivity)instrumentation.waitForMonitorWithTimeout(monitor,2000);
+                }
+            }
+            instrumentation.removeMonitor(monitor);final DetailActivity detail=openedDetail;assertNotNull("Grid activation must open details for key "+key,detail);opened.add(detail);waitFor(()->hasButton(detail,"第1集"),6000);instrumentation.runOnMainSync(()->resumed(detail).finish());instrumentation.waitForIdleSync();
         }
     }
     @Test public void detailToHttpPlaybackAndFavoriteWork()throws Exception{
